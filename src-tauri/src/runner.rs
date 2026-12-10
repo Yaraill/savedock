@@ -1,14 +1,15 @@
 #[cfg(windows)]
 mod windows_job;
 
-use crate::router::{build_command, DownloadRequest, EngineCommand, QualityMode};
+use crate::router::{build_command, DownloadRequest, EngineCommand, Platform, QualityMode};
+use crate::tray::emit_to_main;
 use crate::updater::resolve_binary;
 use serde::Serialize;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, Semaphore};
@@ -44,7 +45,7 @@ impl DownloadManager {
             }
             entry.item.progress()
         };
-        let _ = app.emit("download-progress", progress);
+        emit_to_main(app, "download-progress", progress);
     }
 
     fn remove_finished(&self) -> bool {
@@ -53,10 +54,31 @@ impl DownloadManager {
         queue.retain(|entry| !entry.item.status.is_finished());
         previous_count != queue.len()
     }
+
+    fn retry(
+        &self,
+        task_id: &str,
+        cancel: oneshot::Sender<()>,
+    ) -> Result<(EngineCommand, ProgressPayload), String> {
+        let mut queue = self.queue.lock().expect("download queue lock poisoned");
+        let entry = queue
+            .iter_mut()
+            .find(|entry| entry.item.task_id == task_id)
+            .ok_or_else(|| "İndirme kaydı bulunamadı.".to_string())?;
+        if entry.item.status != TaskStatus::Error {
+            return Err("Yalnızca hata veren indirmeler tekrar denenebilir.".into());
+        }
+        entry
+            .item
+            .update(TaskStatus::Queued, "Yeniden kuyruğa eklendi...");
+        entry.cancel = Some(cancel);
+        Ok((entry.engine.clone(), entry.item.progress()))
+    }
 }
 
 struct QueueEntry {
     item: QueueItem,
+    engine: EngineCommand,
     cancel: Option<oneshot::Sender<()>>,
 }
 
@@ -94,6 +116,7 @@ impl QueueItem {
         self.last_line.clear();
         self.last_line.push_str(line);
         match status {
+            TaskStatus::Queued => self.percent = 0,
             TaskStatus::Done => self.percent = 100,
             TaskStatus::Running => {
                 if let Some(percent) = parse_percent(line) {
@@ -147,7 +170,7 @@ pub fn get_queue(state: State<'_, DownloadManager>) -> Vec<QueueItem> {
 #[tauri::command]
 pub fn clear_finished_tasks(app: AppHandle, state: State<'_, DownloadManager>) {
     if state.remove_finished() {
-        let _ = app.emit("download-queue-cleared", ());
+        emit_to_main(&app, "download-queue-cleared", ());
     }
 }
 
@@ -161,14 +184,13 @@ pub async fn enqueue_download(
     let ffmpeg_path = resolve_binary(&app, "ffmpeg");
     let local_ffmpeg = ffmpeg_path.is_absolute().then_some(ffmpeg_path.as_path());
     let engine_cmd = build_command(&req, local_ffmpeg)?;
-    let binary_path = resolve_binary(&app, engine_cmd.binary);
     let task_id = match client_task_id {
         Some(id) => Uuid::parse_str(&id).map_err(|_| "Geçersiz indirme kimliği.".to_string())?,
         None => Uuid::new_v4(),
     }
     .to_string();
 
-    let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    let (cancel_tx, cancel_rx) = oneshot::channel();
     let progress = {
         let mut queue = state.queue.lock().expect("download queue lock poisoned");
         if queue.iter().any(|entry| entry.item.task_id == task_id) {
@@ -185,25 +207,48 @@ pub async fn enqueue_download(
                 last_line: "Kuyruğa eklendi...".into(),
                 target_dir: engine_cmd.target_dir.clone(),
             },
+            engine: engine_cmd.clone(),
             cancel: Some(cancel_tx),
         };
         let progress = entry.item.progress();
         queue.push(entry);
         progress
     };
-    let _ = app.emit("download-progress", progress);
+    spawn_download(app, state.inner().clone(), engine_cmd, progress, cancel_rx);
+    Ok(task_id)
+}
 
-    let manager = state.inner().clone();
-    let worker_id = task_id.clone();
+#[tauri::command]
+pub async fn retry_download(
+    app: AppHandle,
+    state: State<'_, DownloadManager>,
+    task_id: String,
+) -> Result<(), String> {
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let (engine, progress) = state.retry(&task_id, cancel_tx)?;
+    spawn_download(app, state.inner().clone(), engine, progress, cancel_rx);
+    Ok(())
+}
+
+fn spawn_download(
+    app: AppHandle,
+    manager: DownloadManager,
+    engine: EngineCommand,
+    progress: ProgressPayload,
+    mut cancel_rx: oneshot::Receiver<()>,
+) {
+    let worker_id = progress.task_id.clone();
+    emit_to_main(&app, "download-progress", progress);
 
     tauri::async_runtime::spawn(async move {
+        let binary_path = resolve_binary(&app, engine.binary);
         let (status, line) = tokio::select! {
             biased;
             _ = &mut cancel_rx => cancelled(),
             permit = manager.semaphore.acquire() => match permit {
                 Ok(_permit) => {
                     manager.publish(&app, &worker_id, TaskStatus::Running, "Motor başlatılıyor...");
-                    run_download(&binary_path, engine_cmd, &mut cancel_rx, |line| {
+                    run_download(&binary_path, engine, &mut cancel_rx, |line| {
                         manager.publish(&app, &worker_id, TaskStatus::Running, line);
                     }).await
                 }
@@ -212,8 +257,6 @@ pub async fn enqueue_download(
         };
         manager.publish(&app, &worker_id, status, &line);
     });
-
-    Ok(task_id)
 }
 
 fn cancelled() -> (TaskStatus, String) {
@@ -221,6 +264,41 @@ fn cancelled() -> (TaskStatus, String) {
         TaskStatus::Cancelled,
         "Kullanıcı tarafından iptal edildi.".into(),
     )
+}
+
+fn is_auth_error(line: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    line.contains("401 unauthorized")
+        || line.contains("401: unauthorized")
+        || line.contains("401 client error: unauthorized")
+        || line.contains("login required")
+}
+
+fn download_error(
+    status: ExitStatus,
+    stderr: String,
+    auth_error: Option<String>,
+    platform: &Platform,
+) -> String {
+    let Some(mut message) = auth_error else {
+        return if stderr.is_empty() {
+            format!("Motor başarısız oldu ({status}).")
+        } else {
+            stderr
+        };
+    };
+    if !stderr.is_empty() && message != stderr {
+        message.push('\n');
+        message.push_str(&stderr);
+    }
+    let hint = match platform {
+        Platform::InstagramReel | Platform::InstagramMedia => "Instagram oturum çerezi gerekiyor.",
+        _ => "Oturum çerezi gerekiyor.",
+    };
+    message.push('\n');
+    message.push_str(hint);
+    message.push_str(" Kesit / Çerez / Klasör bölümünden Firefox veya cookies.txt seçin.");
+    message
 }
 
 struct RunningDownload {
@@ -299,6 +377,7 @@ async fn run_download(
         let mut stdout_line = Vec::new();
         let mut stderr_line = Vec::new();
         let mut last_stderr = String::new();
+        let mut auth_error = None;
 
         // read_until retains partial bytes when select polls the other pipe or cancellation.
         while stdout_open || stderr_open {
@@ -321,6 +400,9 @@ async fn run_download(
                 if is_stderr {
                     last_stderr = line.into();
                 }
+                if is_auth_error(line) {
+                    auth_error = Some(line.into());
+                }
             }
             bytes.clear();
         }
@@ -329,7 +411,7 @@ async fn run_download(
             .child
             .wait()
             .await
-            .map(|status| (status, last_stderr))
+            .map(|status| (status, last_stderr, auth_error))
             .map_err(|e| format!("Süreç hatası: {e}"))
     };
 
@@ -340,15 +422,11 @@ async fn run_download(
             Err(e) => (TaskStatus::Error, format!("Süreç sonlandırılamadı: {e}")),
         },
         result = drain_and_wait => match result {
-            Ok((status, _)) if status.success() => (TaskStatus::Done, "İndirme tamamlandı.".into()),
-            Ok((status, last_stderr)) => {
-                let message = if last_stderr.is_empty() {
-                    format!("Motor başarısız oldu ({status}).")
-                } else {
-                    last_stderr
-                };
-                (TaskStatus::Error, message)
-            }
+            Ok((status, _, _)) if status.success() => (TaskStatus::Done, "İndirme tamamlandı.".into()),
+            Ok((status, last_stderr, auth_error)) => (
+                TaskStatus::Error,
+                download_error(status, last_stderr, auth_error, &engine.platform),
+            ),
             Err(message) => {
                 let _ = process.terminate().await;
                 (TaskStatus::Error, message)
@@ -448,6 +526,25 @@ fn folder_opener(_path: &Path, _is_file: bool) -> Result<Command, String> {
 mod tests {
     use super::*;
 
+    fn engine() -> EngineCommand {
+        EngineCommand {
+            binary: "yt-dlp",
+            platform: Platform::InstagramReel,
+            target_dir: PathBuf::from("Instagram"),
+            args: [
+                "--download-sections",
+                "*00:01-00:05",
+                "--cookies",
+                r"C:\Çerez Dosyaları\cookies.txt",
+                "--",
+                "https://www.instagram.com/reel/test/",
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        }
+    }
+
     fn item(task_id: &str, status: TaskStatus) -> QueueItem {
         QueueItem {
             task_id: task_id.into(),
@@ -494,6 +591,7 @@ mod tests {
             .enumerate()
             .map(|(index, status)| QueueEntry {
                 item: item(&index.to_string(), status),
+                engine: engine(),
                 cancel: Some(oneshot::channel().0),
             }),
         );
@@ -505,6 +603,60 @@ mod tests {
         assert_eq!(queue[0].item.status, TaskStatus::Queued);
         assert_eq!(queue[1].item.status, TaskStatus::Running);
         assert!(queue.iter().all(|entry| entry.cancel.is_some()));
+    }
+
+    #[test]
+    fn retry_requeues_the_same_task_with_the_original_engine_arguments() {
+        let manager = DownloadManager::new(1);
+        let original_engine = engine();
+        let mut failed = item("one", TaskStatus::Error);
+        failed.percent = 38;
+        manager.queue.lock().unwrap().push(QueueEntry {
+            item: failed,
+            engine: original_engine.clone(),
+            cancel: None,
+        });
+
+        let (cancel, _cancel_rx) = oneshot::channel();
+        let (retry_engine, progress) = manager.retry("one", cancel).unwrap();
+        assert_eq!(retry_engine.binary, original_engine.binary);
+        assert_eq!(retry_engine.args, original_engine.args);
+        assert_eq!(retry_engine.target_dir, original_engine.target_dir);
+        assert_eq!(progress.task_id, "one");
+        assert_eq!(progress.status, TaskStatus::Queued);
+        assert_eq!(progress.percent, 0);
+        assert!(manager.retry("one", oneshot::channel().0).is_err());
+    }
+
+    #[test]
+    fn auth_hint_keeps_the_original_error_and_stderr() {
+        for line in [
+            "HTTP Error 401: Unauthorized",
+            "401 Unauthorized",
+            "LOGIN REQUIRED",
+        ] {
+            assert!(is_auth_error(line));
+            let output = download_error(
+                ExitStatus::default(),
+                "Motor ayrıntısı".into(),
+                Some(line.into()),
+                &Platform::InstagramMedia,
+            );
+            assert!(output.starts_with(line));
+            assert!(output.contains("Motor ayrıntısı"));
+            assert!(output.contains("Instagram oturum çerezi gerekiyor."));
+            assert!(output.contains("Firefox veya cookies.txt"));
+        }
+        assert!(!is_auth_error("HTTP Error 404: Not Found"));
+        assert_eq!(
+            download_error(
+                ExitStatus::default(),
+                "Motor ayrıntısı".into(),
+                None,
+                &Platform::InstagramMedia
+            ),
+            "Motor ayrıntısı"
+        );
     }
 
     #[tokio::test]

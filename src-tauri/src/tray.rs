@@ -1,11 +1,26 @@
+use serde::Serialize;
 use std::sync::Mutex;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, WebviewWindowBuilder,
 };
 
-fn show_or_create_main_window(app: &AppHandle) {
+pub(crate) fn emit_to_main(
+    app: &AppHandle,
+    event: &'static str,
+    payload: impl Serialize + Clone + Send + 'static,
+) {
+    let handle = app.clone();
+    // Resolve the window on the UI thread, where close and destroy events are handled.
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = handle.get_webview_window("main") {
+            let _ = win.emit(event, payload);
+        }
+    });
+}
+
+pub(crate) fn show_or_create_main_window(app: &AppHandle) {
     static OPENING: Mutex<()> = Mutex::new(());
     let app = app.clone();
     // WebView2 window creation must run outside the synchronous tray callback.
@@ -23,7 +38,7 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
     if let Some(win) = app.get_webview_window("main") {
         win.show()?;
         win.unminimize()?;
-        win.set_focus()?;
+        return win.set_focus();
     } else if let Some(config) = app
         .config()
         .app
@@ -31,7 +46,9 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
         .iter()
         .find(|win| win.label == "main")
     {
-        WebviewWindowBuilder::from_config(app, config)?.build()?;
+        WebviewWindowBuilder::from_config(app, config)?
+            .build()?
+            .set_focus()?;
     }
     Ok(())
 }

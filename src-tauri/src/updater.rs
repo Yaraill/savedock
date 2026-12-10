@@ -4,8 +4,6 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use tauri::Emitter;
 use tauri::{AppHandle, Manager};
 #[cfg(windows)]
 use tokio::fs;
@@ -132,7 +130,8 @@ async fn download_atomic(
                 let pct = ((downloaded * 100) / t.max(1)).min(100) as u8;
                 if pct >= last_pct.saturating_add(5) || (pct == 100 && last_pct < 100) {
                     last_pct = pct;
-                    let _ = app.emit(
+                    crate::tray::emit_to_main(
+                        app,
                         "engine-update-progress",
                         EngineProgress {
                             engine: engine.into(),

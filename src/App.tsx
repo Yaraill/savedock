@@ -47,6 +47,7 @@ export default function App() {
   const [outputDir, setOutputDir] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [browserCookies, setBrowserCookies] = useState<string>("");
+  const [cookiesFile, setCookiesFile] = useState("");
   const [clipStart, setClipStart] = useState("");
   const [clipEnd, setClipEnd] = useState("");
 
@@ -68,6 +69,8 @@ export default function App() {
     let refreshTimer: number | undefined;
     let refreshingQueue = false;
     let queueDirty = false;
+    let readingClipboard = false;
+    let clipboardDirty = false;
     const unlisten: UnlistenFn[] = [];
     const reportError = (err: unknown) => {
       if (active) setErrorMsg(String(err));
@@ -100,6 +103,22 @@ export default function App() {
       if (active) unlisten.push(stop);
       else stop();
     };
+    const loadPendingClipboardUrl = async () => {
+      clipboardDirty = true;
+      if (!active || readingClipboard) return;
+      readingClipboard = true;
+      while (active && clipboardDirty) {
+        clipboardDirty = false;
+        const pending = await invoke<string | null>("take_pending_clipboard_url").catch(reportError);
+        if (active && pending) setUrl(pending);
+      }
+      readingClipboard = false;
+    };
+    const clipboardListener = register<ClipboardLinkEvent>(
+      "clipboard-link-detected",
+      () => void loadPendingClipboardUrl()
+    );
+    void clipboardListener.then(loadPendingClipboardUrl).catch(reportError);
 
     void downloadDir()
       .then((dir) => join(dir, "SaveDock"))
@@ -119,7 +138,7 @@ export default function App() {
     void Promise.all([
       register("download-progress", scheduleQueueRefresh),
       register("download-queue-cleared", scheduleQueueRefresh),
-      register<ClipboardLinkEvent>("clipboard-link-detected", ({ url }) => setUrl(url)),
+      clipboardListener,
       register<EngineProgress>("engine-update-progress", ({ message, percent }) => {
         const pct = percent !== null ? ` (${percent}%)` : "";
         setEngineMsg(`${message}${pct}`);
@@ -185,6 +204,7 @@ export default function App() {
       quality,
       output_dir: outputDir.trim(),
       browser_cookies: browserCookies || null,
+      cookies_file: cookiesFile.trim() || null,
       clip_start: clipStart.trim() || null,
       clip_end: clipEnd.trim() || null,
     };
@@ -354,6 +374,18 @@ export default function App() {
                 <option value="firefox">Firefox</option>
                 <option value="brave">Brave</option>
               </select>
+              <label className="mt-1 text-zinc-400" htmlFor="cookies-file">
+                cookies.txt dosya yolu
+              </label>
+              <input
+                id="cookies-file"
+                value={cookiesFile}
+                onChange={(e) => setCookiesFile(e.target.value)}
+                className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5"
+              />
+              <p className="text-[11px] text-zinc-400">
+                Chrome/Brave/Edge’de şifreleme engeli olursa Firefox veya cookies.txt kullanın.
+              </p>
             </div>
 
             <div className="flex flex-col gap-1">
@@ -380,7 +412,7 @@ export default function App() {
             onClick={() => void invoke("clear_finished_tasks").catch((err) => setErrorMsg(String(err)))}
             className="self-end rounded-md border border-zinc-800 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
           >
-            Tamamlananları Temizle
+            Bitenleri Temizle
           </button>
         )}
         {queue.length === 0 ? (
@@ -391,7 +423,9 @@ export default function App() {
           queue.map((item) => (
             <div
               key={item.task_id}
-              className="bg-zinc-900/60 border border-zinc-800 rounded-lg p-3 flex flex-col gap-2"
+              className={`border rounded-lg p-3 flex flex-col gap-2 ${
+                item.status === "error" ? "border-red-500/40 bg-red-950/20" : "border-zinc-800 bg-zinc-900/60"
+              }`}
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0 flex items-center gap-2">
@@ -399,6 +433,11 @@ export default function App() {
                     {item.platform_label}
                   </span>
                   <span className="text-xs text-zinc-200 truncate">{item.url}</span>
+                  {item.status === "error" && (
+                    <span className="shrink-0 rounded bg-red-500/20 px-2 py-0.5 text-[11px] font-medium text-red-300">
+                      Hata
+                    </span>
+                  )}
                 </div>
 
                 {!isFinished(item.status) && (
@@ -408,6 +447,18 @@ export default function App() {
                     title="İptal et"
                   >
                     <X className="w-4 h-4" />
+                  </button>
+                )}
+                {item.status === "error" && (
+                  <button
+                    onClick={() =>
+                      void invoke("retry_download", { taskId: item.task_id }).catch((err) =>
+                        setErrorMsg(String(err))
+                      )
+                    }
+                    className="shrink-0 rounded-md border border-red-500/40 px-2 py-1 text-xs font-medium text-red-300 hover:bg-red-500/15"
+                  >
+                    Tekrar Dene
                   </button>
                 )}
                 {item.status === "done" && (
@@ -425,28 +476,28 @@ export default function App() {
                 )}
               </div>
 
-              <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
-                <div
-                  className={`h-full transition-all duration-200 ${
-                    item.status === "error"
-                      ? "bg-red-500"
-                      : item.status === "done"
-                      ? "bg-emerald-500"
-                      : "bg-zinc-200"
-                  }`}
-                  style={{ width: `${item.percent}%` }}
-                />
-              </div>
-
-              <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                <span
-                  className={item.status === "error" ? "break-words max-w-[80%]" : "truncate max-w-[80%]"}
-                  title={item.last_line}
-                >
+              {item.status === "error" ? (
+                <p className="whitespace-pre-line break-words text-xs text-red-300">
                   {item.last_line}
-                </span>
-                <span>{item.percent}%</span>
-              </div>
+                </p>
+              ) : (
+                <>
+                  <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-200 ${
+                        item.status === "done" ? "bg-emerald-500" : "bg-zinc-200"
+                      }`}
+                      style={{ width: `${item.percent}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span className="truncate max-w-[80%]" title={item.last_line}>
+                      {item.last_line}
+                    </span>
+                    <span>{item.percent}%</span>
+                  </div>
+                </>
+              )}
             </div>
           ))
         )}

@@ -39,15 +39,30 @@ pub struct DownloadRequest {
     pub quality: QualityMode,
     pub output_dir: String,
     pub browser_cookies: Option<String>,
+    pub cookies_file: Option<String>,
     pub clip_start: Option<String>,
     pub clip_end: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct EngineCommand {
     pub binary: &'static str,
     pub args: Vec<OsString>,
     pub platform: Platform,
     pub target_dir: PathBuf,
+}
+
+fn add_cookie_args(args: &mut Vec<OsString>, req: &DownloadRequest) {
+    let cookie_file = req
+        .cookies_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    if let Some(path) = cookie_file {
+        args.extend(["--cookies".into(), path.into()]);
+    } else if let Some(browser) = &req.browser_cookies {
+        args.extend(["--cookies-from-browser".into(), browser.into()]);
+    }
 }
 
 fn matches_domain(host: &str, domain: &str) -> bool {
@@ -108,9 +123,7 @@ pub fn build_command(
 
     if use_gallery_dl {
         let mut args = vec!["-d".into(), target_dir.as_os_str().into()];
-        if let Some(browser) = &req.browser_cookies {
-            args.extend(["--cookies-from-browser".into(), browser.into()]);
-        }
+        add_cookie_args(&mut args, req);
         args.extend(["--".into(), url_arg]);
         return Ok(EngineCommand {
             binary: "gallery-dl",
@@ -171,9 +184,7 @@ pub fn build_command(
         }
     }
 
-    if let Some(browser) = &req.browser_cookies {
-        args.extend(["--cookies-from-browser".into(), browser.into()]);
-    }
+    add_cookie_args(&mut args, req);
 
     args.extend(["--".into(), url_arg]);
 
@@ -183,4 +194,46 @@ pub fn build_command(
         platform,
         target_dir,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_file_takes_priority_for_both_download_engines() {
+        let path = r"C:\Çerez Dosyaları\cookies.txt";
+        for (url, engine) in [
+            ("https://www.instagram.com/reel/test/", "yt-dlp"),
+            ("https://www.instagram.com/p/test/", "gallery-dl"),
+        ] {
+            let mut request = DownloadRequest {
+                url: url.into(),
+                quality: QualityMode::SourceMax,
+                output_dir: "downloads".into(),
+                browser_cookies: Some("firefox".into()),
+                cookies_file: Some(path.into()),
+                clip_start: None,
+                clip_end: None,
+            };
+            let command = build_command(&request, None).unwrap();
+            assert_eq!(command.binary, engine);
+            assert!(command
+                .args
+                .windows(2)
+                .any(|pair| pair[0] == "--cookies" && pair[1] == path));
+            assert!(!command
+                .args
+                .iter()
+                .any(|arg| arg == "--cookies-from-browser"));
+
+            request.cookies_file = Some("  ".into());
+            let command = build_command(&request, None).unwrap();
+            assert!(!command.args.iter().any(|arg| arg == "--cookies"));
+            assert!(command
+                .args
+                .windows(2)
+                .any(|pair| pair[0] == "--cookies-from-browser" && pair[1] == "firefox"));
+        }
+    }
 }

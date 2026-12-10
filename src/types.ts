@@ -12,6 +12,7 @@ export interface DownloadRequest {
   quality: QualityMode;
   output_dir: string;
   browser_cookies: string | null;
+  cookies_file?: string | null;
   clip_start: string | null;
   clip_end: string | null;
 }
