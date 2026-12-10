@@ -1,0 +1,440 @@
+import { useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { downloadDir, join } from "@tauri-apps/api/path";
+import {
+  ClipboardCheck,
+  Download,
+  RefreshCw,
+  Scissors,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
+import type {
+  ClipboardLinkEvent,
+  DownloadRequest,
+  EngineInfo,
+  EngineProgress,
+  ProgressPayload,
+  QualityMode,
+  QueueItem,
+} from "./types";
+
+function detectPlatformLabel(raw: string): string {
+  if (!raw.trim()) return "Link bekleniyor";
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol !== "https:" && url.protocol !== "http:") return "Genel";
+    const host = url.hostname.replace(/\.+$/, "");
+    const matches = (domain: string) => host === domain || host.endsWith(`.${domain}`);
+    if (host === "youtu.be" || matches("youtube.com")) return "YouTube";
+    if (matches("instagram.com")) return "Instagram";
+    if (matches("x.com") || matches("twitter.com")) return "X (Twitter)";
+  } catch {
+    return "Genel";
+  }
+  return "Genel";
+}
+
+function parsePercent(line: string, prev: number): number {
+  const match = line.match(/(\d{1,3}(?:\.\d+)?)%/);
+  if (!match) return prev;
+  const val = Math.round(Number(match[1]));
+  return Number.isFinite(val) ? Math.min(100, Math.max(0, val)) : prev;
+}
+
+export default function App() {
+  const [url, setUrl] = useState("");
+  const [quality, setQuality] = useState<QualityMode>("source_max");
+  const [outputDir, setOutputDir] = useState("");
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [browserCookies, setBrowserCookies] = useState<string>("");
+  const [clipStart, setClipStart] = useState("");
+  const [clipEnd, setClipEnd] = useState("");
+
+  const [clipboardOn, setClipboardOn] = useState(false);
+  const [clipboardBusy, setClipboardBusy] = useState(false);
+  const [clipboardReady, setClipboardReady] = useState(false);
+  const [listenersReady, setListenersReady] = useState(false);
+  const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [engines, setEngines] = useState<EngineInfo[]>([]);
+  const [updatingEngines, setUpdatingEngines] = useState(false);
+  const [engineMsg, setEngineMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const platformLabel = useMemo(() => detectPlatformLabel(url), [url]);
+
+  useEffect(() => {
+    let active = true;
+    const unlisten: UnlistenFn[] = [];
+    const reportError = (err: unknown) => {
+      if (active) setErrorMsg(String(err));
+    };
+    const register = async <T,>(name: string, handler: (payload: T) => void) => {
+      const stop = await listen<T>(name, ({ payload }) => {
+        if (active) handler(payload);
+      });
+      if (active) unlisten.push(stop);
+      else stop();
+    };
+
+    void downloadDir()
+      .then((dir) => join(dir, "SaveDock"))
+      .then((path) => {
+        if (active) setOutputDir((current) => current || path);
+      })
+      .catch(reportError);
+
+    void invoke<boolean>("get_clipboard_watcher")
+      .then((enabled) => {
+        if (!active) return;
+        setClipboardOn(enabled);
+        setClipboardReady(true);
+      })
+      .catch(reportError);
+
+    void Promise.all([
+      register<ProgressPayload>("download-progress", ({ task_id, status, line }) => {
+        setQueue((prev) =>
+          prev.map((item) =>
+            item.taskId === task_id
+              ? {
+                  ...item,
+                  accepted: true,
+                  status,
+                  lastLine: line,
+                  percent:
+                    status === "done" ? 100 :
+                    status === "running" ? parsePercent(line, item.percent) :
+                    item.percent,
+                }
+              : item
+          )
+        );
+      }),
+      register<ClipboardLinkEvent>("clipboard-link-detected", ({ url }) => setUrl(url)),
+      register<EngineProgress>("engine-update-progress", ({ message, percent }) => {
+        const pct = percent !== null ? ` (${percent}%)` : "";
+        setEngineMsg(`${message}${pct}`);
+      }),
+    ])
+      .then(() => {
+        if (active) setListenersReady(true);
+      })
+      .catch(reportError);
+
+    void invoke<EngineInfo[]>("check_engines")
+      .then((list) => {
+        if (active) setEngines((current) => current.length ? current : list);
+      })
+      .catch(reportError);
+
+    return () => {
+      active = false;
+      unlisten.forEach((stop) => stop());
+    };
+  }, []);
+
+  const toggleClipboard = async () => {
+    const next = !clipboardOn;
+    setClipboardBusy(true);
+    setErrorMsg(null);
+    try {
+      await invoke("set_clipboard_watcher", { enabled: next });
+      setClipboardOn(next);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setClipboardBusy(false);
+    }
+  };
+
+  const handleUpdateEngines = async () => {
+    setUpdatingEngines(true);
+    setErrorMsg(null);
+    setEngineMsg("Motorlar güncelleniyor...");
+    try {
+      await invoke("update_core_engines");
+      setEngines(await invoke<EngineInfo[]>("check_engines"));
+      setEngineMsg("Motorlar güncel.");
+    } catch (err) {
+      setErrorMsg(String(err));
+      setEngineMsg(null);
+    } finally {
+      setUpdatingEngines(false);
+    }
+  };
+
+  const handleEnqueue = async () => {
+    const trimmed = url.trim();
+    if (!listenersReady || !trimmed || !outputDir.trim()) return;
+    setErrorMsg(null);
+
+    const req: DownloadRequest = {
+      url: trimmed,
+      quality,
+      output_dir: outputDir.trim(),
+      browser_cookies: browserCookies || null,
+      clip_start: clipStart.trim() || null,
+      clip_end: clipEnd.trim() || null,
+    };
+
+    const taskId = crypto.randomUUID();
+    setQueue((prev) => [
+      {
+        taskId,
+        url: trimmed,
+        platformLabel: detectPlatformLabel(trimmed),
+        quality,
+        accepted: false,
+        status: "queued",
+        percent: 0,
+        lastLine: "Kuyruğa ekleniyor...",
+      },
+      ...prev,
+    ]);
+    try {
+      await invoke("enqueue_download", { req, clientTaskId: taskId });
+      setUrl((current) => current === url ? "" : current);
+    } catch (err) {
+      setQueue((prev) => prev.filter((item) => item.taskId !== taskId));
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleCancel = async (taskId: string) => {
+    try {
+      await invoke("cancel_download", { taskId });
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-100 p-6 flex flex-col gap-5 select-none">
+      <header className="flex items-center justify-between">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">SaveDock</h1>
+          <p className="text-xs text-zinc-400">
+            YouTube · Instagram · X — Kaynak kalitesinde yerel indirici
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            onClick={toggleClipboard}
+            disabled={!listenersReady || !clipboardReady || clipboardBusy}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+              clipboardOn
+                ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+                : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <ClipboardCheck className="w-3.5 h-3.5" />
+            Pano İzleyici {clipboardOn ? "Açık" : "Kapalı"}
+          </button>
+
+          <button
+            onClick={handleUpdateEngines}
+            disabled={!listenersReady || updatingEngines}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-zinc-900 border border-zinc-800 hover:bg-zinc-800 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${updatingEngines ? "animate-spin" : ""}`} />
+            Motorları Güncelle
+          </button>
+        </div>
+      </header>
+
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        {engines.map((eng) => (
+          <span
+            key={eng.name}
+            className={`px-2.5 py-1 rounded-md border ${
+              eng.installed
+                ? "bg-zinc-900 border-zinc-800 text-zinc-300"
+                : "bg-red-500/10 border-red-500/30 text-red-300"
+            }`}
+          >
+            <span
+              className={`inline-block w-1.5 h-1.5 rounded-full mr-1.5 ${
+                eng.installed ? "bg-emerald-400" : "bg-red-400"
+              }`}
+            />
+            {eng.name} {eng.installed ? "" : "(Eksik)"}
+          </span>
+        ))}
+        {engineMsg && <span className="text-zinc-400 ml-2">{engineMsg}</span>}
+      </div>
+
+      <section className="bg-zinc-900/70 border border-zinc-800 rounded-xl p-4 flex flex-col gap-3">
+        <div className="flex gap-2">
+          <div className="relative flex-1">
+            <input
+              type="text"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleEnqueue()}
+              placeholder="YouTube, Instagram (post/reel/story) veya X linkini yapıştır..."
+              className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3.5 py-2.5 pr-24 text-sm focus:outline-none focus:border-zinc-600"
+            />
+            <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] px-2 py-0.5 rounded bg-zinc-800 text-zinc-300">
+              {platformLabel}
+            </span>
+          </div>
+
+          <button
+            onClick={handleEnqueue}
+            disabled={!listenersReady}
+            className="flex items-center gap-2 px-5 py-2.5 rounded-lg bg-zinc-100 text-zinc-950 font-medium text-sm hover:bg-white transition"
+          >
+            <Download className="w-4 h-4" />
+            İndir
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex gap-1.5 bg-zinc-950 p-1 rounded-lg border border-zinc-800">
+            {(
+              [
+                ["source_max", "Saf Kaynak (MKV)"],
+                ["compatible_mp4", "Uyumlu MP4"],
+                ["audio_only", "Sadece Ses (MP3)"],
+              ] as const
+            ).map(([val, label]) => (
+              <button
+                key={val}
+                onClick={() => setQuality(val)}
+                className={`px-3 py-1 rounded-md text-xs font-medium transition ${
+                  quality === val
+                    ? "bg-zinc-800 text-white"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            onClick={() => setShowAdvanced((s) => !s)}
+            className="flex items-center gap-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            Kesit / Çerez / Klasör
+          </button>
+        </div>
+
+        {showAdvanced && (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-zinc-800 text-xs">
+            <div className="flex flex-col gap-1">
+              <label className="text-zinc-400 flex items-center gap-1">
+                <Scissors className="w-3 h-3" /> Kesit Aralığı (YouTube)
+              </label>
+              <div className="flex gap-1.5">
+                <input
+                  value={clipStart}
+                  onChange={(e) => setClipStart(e.target.value)}
+                  placeholder="00:01:00"
+                  className="w-1/2 bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5"
+                />
+                <input
+                  value={clipEnd}
+                  onChange={(e) => setClipEnd(e.target.value)}
+                  placeholder="00:01:45"
+                  className="w-1/2 bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <label className="text-zinc-400">Tarayıcı Çerezi (Story için)</label>
+              <select
+                value={browserCookies}
+                onChange={(e) => setBrowserCookies(e.target.value)}
+                className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5"
+              >
+                <option value="">Yok (Girişsiz)</option>
+                <option value="chrome">Chrome</option>
+                <option value="edge">Edge</option>
+                <option value="firefox">Firefox</option>
+                <option value="brave">Brave</option>
+              </select>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <label className="text-zinc-400">Kayıt Klasörü</label>
+              <input
+                value={outputDir}
+                onChange={(e) => setOutputDir(e.target.value)}
+                className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5"
+              />
+            </div>
+          </div>
+        )}
+
+        {errorMsg && (
+          <p className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">
+            {errorMsg}
+          </p>
+        )}
+      </section>
+
+      <section className="flex-1 flex flex-col gap-2 overflow-y-auto">
+        {queue.length === 0 ? (
+          <div className="flex-1 flex items-center justify-center border border-dashed border-zinc-800 rounded-xl text-xs text-zinc-500">
+            Henüz indirme yok. Link yapıştırıp Enter'a basabilirsin.
+          </div>
+        ) : (
+          queue.map((item) => (
+            <div
+              key={item.taskId}
+              className="bg-zinc-900/60 border border-zinc-800 rounded-lg p-3 flex flex-col gap-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0 flex items-center gap-2">
+                  <span className="text-[11px] px-2 py-0.5 rounded bg-zinc-800 text-zinc-300 shrink-0">
+                    {item.platformLabel}
+                  </span>
+                  <span className="text-xs text-zinc-200 truncate">{item.url}</span>
+                </div>
+
+                {item.accepted && (item.status === "queued" || item.status === "running") && (
+                  <button
+                    onClick={() => handleCancel(item.taskId)}
+                    className="text-zinc-400 hover:text-red-400 p-1"
+                    title="İptal et"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+
+              <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-200 ${
+                    item.status === "error"
+                      ? "bg-red-500"
+                      : item.status === "done"
+                      ? "bg-emerald-500"
+                      : "bg-zinc-200"
+                  }`}
+                  style={{ width: `${item.percent}%` }}
+                />
+              </div>
+
+              <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                <span
+                  className={item.status === "error" ? "break-words max-w-[80%]" : "truncate max-w-[80%]"}
+                  title={item.lastLine}
+                >
+                  {item.lastLine}
+                </span>
+                <span>{item.percent}%</span>
+              </div>
+            </div>
+          ))
+        )}
+      </section>
+    </div>
+  );
+}

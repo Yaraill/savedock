@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default capabilities for SaveDock main window","local":true,"windows":["main"],"permissions":["core:default","core:event:default","core:path:default","core:window:default"]}}
