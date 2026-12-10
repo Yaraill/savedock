@@ -8,10 +8,11 @@ use crate::updater::resolve_binary;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::{ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::{AppHandle, State};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, Semaphore};
 use uuid::Uuid;
@@ -40,16 +41,17 @@ impl DownloadManager {
             let Some(entry) = queue.iter_mut().find(|entry| entry.item.task_id == task_id) else {
                 return;
             };
-            let completed = (status == TaskStatus::Done && entry.item.status != TaskStatus::Done)
-                .then(|| {
-                    HistoryItem::new(
-                        entry.item.url.clone(),
-                        entry.item.platform_label.into(),
-                        entry.item.quality,
-                        entry.item.target_dir.to_string_lossy().into_owned(),
-                    )
-                });
-            entry.item.update(status, line);
+            if !entry.item.update(status, line) {
+                return;
+            }
+            let completed = (status == TaskStatus::Done).then(|| {
+                HistoryItem::new(
+                    entry.item.url.clone(),
+                    entry.item.platform_label.into(),
+                    entry.item.quality,
+                    entry.item.target_dir.to_string_lossy().into_owned(),
+                )
+            });
             if status.is_finished() {
                 entry.cancel = None;
             }
@@ -151,7 +153,16 @@ pub struct QueueItem {
 }
 
 impl QueueItem {
-    fn update(&mut self, status: TaskStatus, line: &str) {
+    fn update(&mut self, status: TaskStatus, line: &str) -> bool {
+        use TaskStatus::*;
+        if !matches!(
+            (self.status, status),
+            (Queued, Running | Cancelled | Error)
+                | (Running, Running | Done | Cancelled | Error)
+                | (Error, Queued)
+        ) {
+            return false;
+        }
         self.status = status;
         self.last_line.clear();
         self.last_line.push_str(line);
@@ -160,11 +171,12 @@ impl QueueItem {
             TaskStatus::Done => self.percent = 100,
             TaskStatus::Running => {
                 if let Some(percent) = parse_percent(line) {
-                    self.percent = percent;
+                    self.percent = self.percent.max(percent);
                 }
             }
             _ => {}
         }
+        true
     }
 
     fn progress(&self) -> ProgressPayload {
@@ -178,13 +190,24 @@ impl QueueItem {
 }
 
 fn parse_percent(line: &str) -> Option<u8> {
-    line.match_indices('%').find_map(|(index, _)| {
-        let number = line[..index]
-            .rsplit(|c: char| !c.is_ascii_digit() && c != '.')
-            .next()?;
+    let parse_token = |token: &str| {
+        let (number, suffix) = token.split_once('%')?;
+        if !number.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+            || suffix.starts_with(|c: char| c == '%' || c.is_ascii_alphanumeric())
+        {
+            return None;
+        }
         let value = number.parse::<f64>().ok()?;
-        Some(value.round().clamp(0.0, 100.0) as u8)
-    })
+        (0.0..=100.0)
+            .contains(&value)
+            .then_some(value.round() as u8)
+    };
+    let line = line.trim_start();
+    if let Some(body) = line.strip_prefix("[download]") {
+        // yt-dlp also logs filenames here, which can contain arbitrary percentages.
+        return parse_token(body.split_whitespace().next()?);
+    }
+    line.split_whitespace().find_map(parse_token)
 }
 
 #[derive(Clone, Serialize)]
@@ -222,8 +245,7 @@ pub async fn enqueue_download(
     client_task_id: Option<String>,
 ) -> Result<String, String> {
     let ffmpeg_path = resolve_binary(&app, "ffmpeg");
-    let local_ffmpeg = ffmpeg_path.is_absolute().then_some(ffmpeg_path.as_path());
-    let engine_cmd = build_command(&req, local_ffmpeg)?;
+    let engine_cmd = build_command(&req, Some(&ffmpeg_path))?;
     let task_id = match client_task_id {
         Some(id) => Uuid::parse_str(&id).map_err(|_| "Geçersiz indirme kimliği.".to_string())?,
         None => Uuid::new_v4(),
@@ -266,9 +288,8 @@ pub async fn retry_download(
     options: RetryOptions,
 ) -> Result<(), String> {
     let ffmpeg_path = resolve_binary(&app, "ffmpeg");
-    let local_ffmpeg = ffmpeg_path.is_absolute().then_some(ffmpeg_path.as_path());
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    let (engine, progress) = state.retry(&task_id, options, local_ffmpeg, cancel_tx)?;
+    let (engine, progress) = state.retry(&task_id, options, Some(&ffmpeg_path), cancel_tx)?;
     spawn_download(app, state.inner().clone(), engine, progress, cancel_rx);
     Ok(())
 }
@@ -350,6 +371,18 @@ pub(crate) struct EngineProcess {
     job: Option<WindowsJob>,
 }
 
+async fn read_bounded(pipe: impl AsyncRead + Unpin, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pipe.take(limit as u64 + 1).read_to_end(&mut bytes).await?;
+    if bytes.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Motor çıktısı boyut sınırını aştı.",
+        ));
+    }
+    Ok(bytes)
+}
+
 impl EngineProcess {
     pub(crate) async fn spawn(mut cmd: Command) -> io::Result<Self> {
         cmd.kill_on_drop(true);
@@ -385,6 +418,33 @@ impl EngineProcess {
             }
         }
         self.child.kill().await
+    }
+
+    pub(crate) async fn output(
+        &mut self,
+        deadline: Duration,
+        stdout_limit: usize,
+    ) -> io::Result<Output> {
+        let stdout = self.child.stdout.take().expect("stdout piped");
+        let stderr = self.child.stderr.take().expect("stderr piped");
+        let result = tokio::time::timeout(deadline, async {
+            let (status, stdout, stderr) = tokio::try_join!(
+                self.child.wait(),
+                read_bounded(stdout, stdout_limit),
+                read_bounded(stderr, 1024 * 1024),
+            )?;
+            Ok(Output {
+                status,
+                stdout,
+                stderr,
+            })
+        })
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+        if result.is_err() {
+            self.terminate().await?;
+        }
+        result
     }
 }
 
@@ -595,6 +655,64 @@ mod tests {
     }
 
     #[test]
+    fn percent_is_bounded_monotone_and_ignores_malformed_tokens() {
+        assert_eq!(
+            parse_percent("[download] Destination: an 80% discount.mp4"),
+            None
+        );
+        assert_eq!(parse_percent(&"%".repeat(64 * 1024)), None);
+        for bad in [
+            "-", "-7%", "5..4%", "1e2%", "NaN%", "100.1%", "101%", "45%%", "10%20", "file%20",
+            "name30%",
+        ] {
+            assert_eq!(parse_percent(bad), None, "{bad}");
+            assert_eq!(parse_percent(&format!("{bad} 42.7% 75%")), Some(43));
+        }
+        for peak in 0..=100 {
+            let mut task = item("one", TaskStatus::Queued);
+            for next in [0, peak, peak / 2, 0, 100] {
+                let previous = task.percent;
+                assert!(task.update(TaskStatus::Running, &format!("[download] {next}% of 10MiB")));
+                assert_eq!(task.percent, previous.max(next));
+            }
+        }
+    }
+
+    #[test]
+    fn queue_transition_matrix_preserves_rejected_snapshots() {
+        use TaskStatus::*;
+        let statuses = [Queued, Running, Done, Cancelled, Error];
+        let successors: [&[TaskStatus]; 5] = [
+            &[Running, Error, Cancelled],
+            &[Running, Done, Error, Cancelled],
+            &[],
+            &[],
+            &[Queued],
+        ];
+        for (from, allowed) in statuses.into_iter().zip(successors) {
+            for to in statuses {
+                let mut task = item("one", from);
+                task.percent = 52;
+                let before = serde_json::to_value(&task).unwrap();
+                assert_eq!(task.update(to, "new line"), allowed.contains(&to));
+                if allowed.contains(&to) {
+                    assert_eq!(task.status, to);
+                    assert_eq!(
+                        task.percent,
+                        match to {
+                            Done => 100,
+                            Queued => 0,
+                            _ => 52,
+                        }
+                    );
+                } else {
+                    assert_eq!(serde_json::to_value(task).unwrap(), before);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn progress_snapshot_keeps_percent_until_the_next_update() {
         let mut task = item("one", TaskStatus::Queued);
         task.update(TaskStatus::Running, "[download] 37.5% of 20MiB");
@@ -614,31 +732,37 @@ mod tests {
 
     #[test]
     fn clearing_finished_preserves_queued_and_running_tasks() {
-        let manager = DownloadManager::new(1);
-        manager.queue.lock().unwrap().extend(
-            [
-                TaskStatus::Queued,
-                TaskStatus::Done,
-                TaskStatus::Running,
-                TaskStatus::Cancelled,
-                TaskStatus::Error,
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(index, status)| QueueEntry {
-                item: item(&index.to_string(), status),
-                request: request(),
-                cancel: Some(oneshot::channel().0),
-            }),
-        );
-
-        assert!(manager.remove_finished());
-        assert!(!manager.remove_finished());
-        let queue = manager.queue.lock().unwrap();
-        assert_eq!(queue.len(), 2);
-        assert_eq!(queue[0].item.status, TaskStatus::Queued);
-        assert_eq!(queue[1].item.status, TaskStatus::Running);
-        assert!(queue.iter().all(|entry| entry.cancel.is_some()));
+        use TaskStatus::*;
+        let statuses = [Queued, Running, Done, Cancelled, Error];
+        for first in statuses {
+            for second in statuses {
+                for third in statuses {
+                    let manager = DownloadManager::new(1);
+                    let mut survivors = Vec::new();
+                    for (index, status) in [first, second, third].into_iter().enumerate() {
+                        let id = index.to_string();
+                        let (cancel, receiver) = oneshot::channel();
+                        if matches!(status, Queued | Running) {
+                            survivors.push((id.clone(), receiver));
+                        }
+                        manager.queue.lock().unwrap().push(QueueEntry {
+                            item: item(&id, status),
+                            request: request(),
+                            cancel: Some(cancel),
+                        });
+                    }
+                    assert_eq!(manager.remove_finished(), survivors.len() < 3);
+                    assert!(!manager.remove_finished());
+                    let mut queue = manager.queue.lock().unwrap();
+                    assert_eq!(queue.len(), survivors.len());
+                    for (entry, (id, mut receiver)) in queue.iter_mut().zip(survivors) {
+                        assert_eq!(entry.item.task_id, id);
+                        entry.cancel.take().unwrap().send(()).unwrap();
+                        receiver.try_recv().unwrap();
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -727,6 +851,77 @@ mod tests {
             ),
             "Motor ayrıntısı"
         );
+    }
+
+    #[tokio::test]
+    async fn captured_output_accepts_the_limit_and_reaps_an_oversized_producer() {
+        for count in [0, 7, 8, 9] {
+            let input = vec![b'x'; count];
+            let output = read_bounded(input.as_slice(), 8).await;
+            if count <= 8 {
+                assert_eq!(output.unwrap(), input);
+            } else {
+                assert_eq!(output.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+        }
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "runner::tests::noisy_engine_fixture",
+            "--ignored",
+            "--nocapture",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut process = EngineProcess::spawn(cmd).await.unwrap();
+        let result = process.output(Duration::from_secs(30), 8192).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(process.child.try_wait().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn both_full_pipes_are_drained_and_the_last_error_survives_invalid_utf8() {
+        let args = [
+            "--exact",
+            "runner::tests::noisy_engine_fixture",
+            "--ignored",
+            "--nocapture",
+        ];
+        let engine = EngineCommand {
+            binary: "fixture",
+            args: args.into_iter().map(Into::into).collect(),
+            platform: Platform::InstagramMedia,
+            target_dir: PathBuf::new(),
+        };
+        let (_tx, mut rx) = oneshot::channel();
+        let (mut stdout, mut stderr) = (0, 0);
+        let (status, message) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run_download(&std::env::current_exe().unwrap(), engine, &mut rx, |line| {
+                stdout += usize::from(line.starts_with("out:"));
+                stderr += usize::from(line.starts_with("err:"));
+            }),
+        )
+        .await
+        .expect("pipe drain stalled");
+        assert_eq!((stdout, stderr), (512, 512));
+        assert_eq!(status, TaskStatus::Error);
+        assert!(message.contains("login required"));
+        assert!(message.contains("last-error"));
+    }
+
+    #[test]
+    #[ignore = "subprocess for the pipe-drain test"]
+    fn noisy_engine_fixture() -> Result<(), &'static str> {
+        use std::io::Write;
+        let block = "a".repeat(1024);
+        for _ in 0..512 {
+            println!("out:{block}");
+            eprintln!("err:{block}");
+        }
+        println!("login required");
+        std::io::stderr().write_all(b"invalid:\xff\n").unwrap();
+        Err("last-error")
     }
 
     #[tokio::test]

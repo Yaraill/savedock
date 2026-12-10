@@ -65,7 +65,7 @@ pub(crate) fn add_cookie_args(
 ) {
     if let Some(path) = cookie_file {
         args.extend(["--cookies".into(), path.as_os_str().into()]);
-    } else if let Some(browser) = browser {
+    } else if let Some(browser) = browser.map(str::trim).filter(|name| !name.is_empty()) {
         args.extend(["--cookies-from-browser".into(), browser.into()]);
     }
 }
@@ -151,7 +151,7 @@ pub fn build_command(
         "%(uploader)s - %(title).80s [%(id)s].%(ext)s".into(),
     ];
 
-    if let Some(ffmpeg) = local_ffmpeg {
+    if let Some(ffmpeg) = local_ffmpeg.filter(|path| path.is_absolute()) {
         args.extend(["--ffmpeg-location".into(), ffmpeg.as_os_str().to_owned()]);
     }
 
@@ -209,6 +209,102 @@ pub fn build_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_http_hosts_on_a_domain_boundary_receive_a_platform_label() {
+        for scheme in ["http", "HTTPS"] {
+            for (domain, label) in [
+                ("youtube.com", "YouTube"),
+                ("instagram.com", "Instagram"),
+                ("twitter.com", "X (Twitter)"),
+                ("x.com", "X (Twitter)"),
+            ] {
+                for (host, expected) in [
+                    (domain.to_uppercase(), label),
+                    (format!("M.{domain}."), label),
+                    (format!("evil-{domain}"), "Genel"),
+                    (format!("not{domain}"), "Genel"),
+                    (format!("{domain}.example"), "Genel"),
+                    (format!("{domain}@example.org"), "Genel"),
+                ] {
+                    let raw = format!(" \t{scheme}://{host}/reel/1 \r\n");
+                    assert_eq!(classify_url(&raw).unwrap().1.label(), expected, "{raw}");
+                }
+            }
+        }
+        assert_eq!(
+            classify_url("https://YOUTU.BE/a").unwrap().1.label(),
+            "YouTube"
+        );
+        for raw in [
+            "",
+            "not a url",
+            "//youtube.com",
+            "https://",
+            "ftp://x.com/v",
+            "file:///youtube.com",
+            "data:text/plain,x",
+            "javascript:alert(1)",
+        ] {
+            assert!(classify_url(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn command_matrix_keeps_the_url_last_and_only_overrides_an_installed_ffmpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = crate::updater::binary_in(None, "ffmpeg");
+        let path = dir.path().join(&bare);
+        for installed in [false, true] {
+            if installed {
+                std::fs::write(&path, b"fixture").unwrap();
+            }
+            let resolved = crate::updater::binary_in(Some(dir.path()), "ffmpeg");
+            assert_eq!(&resolved, if installed { &path } else { &bare });
+            for quality in [
+                QualityMode::SourceMax,
+                QualityMode::CompatibleMp4,
+                QualityMode::AudioOnly,
+            ] {
+                for host in ["youtube.com", "instagram.com", "x.com", "example.org"] {
+                    let req = DownloadRequest {
+                        url: format!("https://{host}/p/--cookies?name=-o"),
+                        quality,
+                        output_dir: dir.path().display().to_string(),
+                        browser_cookies: Some("  ".into()),
+                        cookies_file: None,
+                        clip_start: Some("00:01".into()),
+                        clip_end: Some("00:04".into()),
+                    };
+                    let cmd = build_command(&req, Some(&resolved)).unwrap();
+                    assert!(cmd.args.ends_with(&["--".into(), req.url.into()]));
+                    assert_eq!(cmd.args.iter().filter(|arg| *arg == "--").count(), 1);
+                    assert!(!cmd.args.iter().any(|arg| arg == "--cookies-from-browser"));
+                    assert_eq!(
+                        cmd.args
+                            .windows(2)
+                            .find(|pair| pair[0] == "--ffmpeg-location")
+                            .map(|pair| pair[1].as_os_str()),
+                        (installed && cmd.binary == "yt-dlp").then_some(path.as_os_str())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cookie_path_cleaning_is_idempotent_and_preserves_internal_spaces() {
+        for left in ["", "\"", "  \"", "\t\"  "] {
+            for right in ["", "\"  ", "\r\n"] {
+                for name in ["", r"C:\Çerez Dosyaları\cookies.txt"] {
+                    let raw = format!("{left}{name}{right}");
+                    let path = clean_cookie_file(Some(&raw));
+                    assert_eq!(path, (!name.is_empty()).then(|| Path::new(name)));
+                    assert_eq!(path, clean_cookie_file(path.and_then(Path::to_str)));
+                }
+            }
+        }
+    }
 
     #[test]
     fn cookie_file_takes_priority_for_both_download_engines() {

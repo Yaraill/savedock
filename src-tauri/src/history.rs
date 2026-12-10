@@ -2,10 +2,9 @@ use crate::router::QualityMode;
 use crate::tray::emit_to_main;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
@@ -46,18 +45,14 @@ impl HistoryItem {
 
 pub struct HistoryStore {
     path: PathBuf,
-    lock: Mutex<()>,
 }
 
 impl HistoryStore {
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            lock: Mutex::new(()),
-        }
+        Self { path }
     }
 
-    fn read(&self) -> io::Result<Vec<HistoryItem>> {
+    fn snapshot(&self) -> io::Result<Vec<HistoryItem>> {
         let mut items: Vec<HistoryItem> = match fs::read(&self.path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -67,14 +62,12 @@ impl HistoryStore {
         Ok(items)
     }
 
-    fn snapshot(&self) -> io::Result<Vec<HistoryItem>> {
-        let _guard = self.lock.lock().expect("download history lock poisoned");
-        self.read()
-    }
-
     fn append(&self, item: HistoryItem) -> io::Result<()> {
         self.update(|items| {
-            items.insert(0, item);
+            let position =
+                items.partition_point(|existing| existing.completed_at > item.completed_at);
+            items.insert(position, item);
+            items.truncate(HISTORY_LIMIT);
             true
         })
         .map(|_| ())
@@ -97,32 +90,26 @@ impl HistoryStore {
     }
 
     fn update(&self, change: impl FnOnce(&mut Vec<HistoryItem>) -> bool) -> io::Result<bool> {
-        let _guard = self.lock.lock().expect("download history lock poisoned");
-        let mut items = self.read()?;
-        if !change(&mut items) {
-            return Ok(false);
-        }
-        order_and_limit(&mut items);
-        self.write(&items)?;
-        Ok(true)
-    }
-
-    fn write(&self, items: &[HistoryItem]) -> io::Result<()> {
+        // A second tray instance may write the same history. Lock a stable sibling
+        // because atomic replacement changes the file behind the history.json path.
         let dir = self
             .path
             .parent()
             .ok_or_else(|| io::Error::other("Geçmiş klasörü bulunamadı."))?;
         fs::create_dir_all(dir)?;
-        let bytes = serde_json::to_vec_pretty(items)?;
-        let temp_path = dir.join(format!("history-{}.tmp", Uuid::new_v4()));
-        let mut file = File::create_new(&temp_path)?;
-        let written = file.write_all(&bytes).and_then(|()| file.sync_all());
-        drop(file);
-        let result = written.and_then(|()| fs::rename(&temp_path, &self.path));
-        if result.is_err() {
-            let _ = fs::remove_file(&temp_path);
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension("lock"))?;
+        lock.lock()?;
+        let mut items = self.snapshot()?;
+        if !change(&mut items) {
+            return Ok(false);
         }
-        result
+        crate::storage::write_json(&self.path, &items, true)?;
+        Ok(true)
     }
 }
 
@@ -192,14 +179,64 @@ mod tests {
     }
 
     #[test]
+    fn order_and_limit_match_a_stable_reference_at_the_boundary() {
+        for count in [0, 1, 199, 200, 201, 401] {
+            for modulus in [1, 7, 409] {
+                let stamp = |i: usize| ((i * 73) % modulus) as u64;
+                let mut items: Vec<_> = (0..count).map(|i| item(i, stamp(i))).collect();
+                let mut expected: Vec<_> = (0..count).collect();
+                expected.sort_unstable_by_key(|&i| (Reverse(stamp(i)), i));
+                expected.truncate(200);
+                for _ in 0..2 {
+                    order_and_limit(&mut items);
+                    assert!(items
+                        .iter()
+                        .map(|item| item.id.parse::<usize>().unwrap())
+                        .eq(expected.iter().copied()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_completions_survive_reopening_and_invalid_json_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let store = HistoryStore::new(path.clone());
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for i in (worker..16).step_by(4) {
+                        store.append(item(i, i as u64)).unwrap();
+                    }
+                });
+            }
+        });
+        let reopened = HistoryStore::new(path.clone());
+        let items = reopened.snapshot().unwrap();
+        assert!(items.iter().map(|item| item.completed_at).eq((0..16).rev()));
+        fs::write(&path, b"incomplete").unwrap();
+        assert!(reopened.append(item(16, 16)).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"incomplete");
+        assert!(fs::read_dir(dir.path()).unwrap().all(|entry| entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext != "tmp")));
+    }
+
+    #[test]
     fn persisted_history_keeps_the_latest_records_and_supports_deletion() {
-        let dir = std::env::temp_dir().join(format!("savedock-history-{}", Uuid::new_v4()));
-        let path = dir.join("history.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
         let store = HistoryStore::new(path.clone());
         assert!(store.snapshot().unwrap().is_empty());
 
         let initial: Vec<_> = (0..HISTORY_LIMIT).map(|i| item(i, i as u64)).collect();
-        store.write(&initial).unwrap();
+        crate::storage::write_json(&path, &initial, true).unwrap();
         store.append(item(200, 200)).unwrap();
         store.append(item(201, 200)).unwrap();
 
@@ -218,7 +255,5 @@ mod tests {
         assert_eq!(store.snapshot().unwrap()[0].id, "200");
         assert!(reopened.clear().unwrap());
         assert!(store.snapshot().unwrap().is_empty());
-        fs::remove_file(path).unwrap();
-        fs::remove_dir(dir).unwrap();
     }
 }

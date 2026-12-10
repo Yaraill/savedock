@@ -2,7 +2,6 @@ use crate::router::{add_cookie_args, classify_url, clean_cookie_file};
 use crate::runner::EngineProcess;
 use crate::updater::resolve_binary;
 use serde::{Deserialize, Serialize};
-use serde_json::Number;
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
@@ -10,9 +9,8 @@ use std::process::Stdio;
 use std::time::Duration;
 use tauri::AppHandle;
 use tempfile::TempPath;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::time::timeout;
 use url::Url;
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(12);
@@ -30,7 +28,7 @@ struct YtDlpMetadata {
     title: String,
     uploader: Option<String>,
     channel: Option<String>,
-    duration: Option<Number>,
+    duration: Option<serde_json::Value>,
     thumbnail: Option<String>,
 }
 
@@ -54,7 +52,7 @@ fn parse_metadata(stdout: &[u8]) -> Result<MediaMetadata, String> {
         uploader: raw
             .uploader
             .filter(|name| !name.trim().is_empty())
-            .or(raw.channel),
+            .or_else(|| raw.channel.filter(|name| !name.trim().is_empty())),
         duration_seconds,
         thumbnail_url: raw.thumbnail.filter(|value| {
             Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
@@ -113,39 +111,27 @@ async fn read_output(
     process: &mut EngineProcess,
     max_wait: Duration,
 ) -> Result<MediaMetadata, String> {
-    let mut stdout = process.child.stdout.take().expect("stdout piped");
-    let mut stderr = process.child.stderr.take().expect("stderr piped");
-    let mut json = Vec::new();
-    let mut errors = Vec::new();
-
-    let output = timeout(max_wait, async {
-        tokio::try_join!(
-            process.child.wait(),
-            stdout.read_to_end(&mut json),
-            stderr.read_to_end(&mut errors),
-        )
-    })
-    .await;
-
-    match output {
-        Ok(Ok((status, _, _))) if status.success() => parse_metadata(&json),
-        Ok(Ok((status, _, _))) => Err(String::from_utf8_lossy(&errors)
-            .lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())
-            .map_or_else(|| format!("Önizleme alınamadı ({status})."), str::to_owned)),
-        Ok(Err(error)) => {
-            let _ = process.terminate().await;
-            Err(format!("Önizleme çıktısı okunamadı: {error}"))
-        }
-        Err(_) => {
-            process
-                .terminate()
-                .await
-                .map_err(|error| format!("Önizleme süreci sonlandırılamadı: {error}"))?;
-            Err("Önizleme zaman aşımına uğradı.".into())
-        }
+    let output = process
+        .output(max_wait, 16 * 1024 * 1024)
+        .await
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                "Önizleme zaman aşımına uğradı.".into()
+            } else {
+                format!("Önizleme çıktısı okunamadı: {error}")
+            }
+        })?;
+    if output.status.success() {
+        return parse_metadata(&output.stdout);
     }
+    Err(String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .map_or_else(
+            || format!("Önizleme alınamadı ({}).", output.status),
+            str::to_owned,
+        ))
 }
 
 #[tauri::command]
@@ -175,6 +161,41 @@ pub async fn fetch_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_duration_and_empty_fields_do_not_discard_a_valid_title() {
+        for (duration, expected) in [
+            ("null", None),
+            ("false", None),
+            ("[]", None),
+            ("{}", None),
+            ("\"unknown\"", None),
+            ("-0.5", None),
+            ("1e20", None),
+            ("0.0", Some(0)),
+            ("1.999", Some(1)),
+            ("18446744073709551615", Some(u64::MAX)),
+            ("18446744073709551616", None),
+        ] {
+            let json = format!(
+                r#"{{"title":"T","uploader":" ","channel":" ","duration":{duration},"thumbnail":""}}"#
+            );
+            let result = parse_metadata(json.as_bytes()).unwrap();
+            assert_eq!(result.duration_seconds, expected, "{duration}");
+            assert_eq!(result.uploader, None);
+            assert_eq!(result.thumbnail_url, None);
+        }
+        for invalid in [
+            b"{".as_slice(),
+            b"null",
+            b"{}",
+            br#"{"title":" "}"#,
+            br#"{"title":null}"#,
+            &[0xff],
+        ] {
+            assert!(parse_metadata(invalid).is_err());
+        }
+    }
 
     #[test]
     fn metadata_accepts_integer_and_fractional_durations_with_optional_fields() {
@@ -212,6 +233,7 @@ mod tests {
         let url = Url::parse("https://example.com/video").unwrap();
         let cmd = preview_command(Path::new("yt-dlp"), &url, Some(&copy), Some("firefox"));
         let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert!(args.ends_with(&["--".as_ref(), url.as_str().as_ref()]));
         assert!(args
             .windows(2)
             .any(|pair| pair[0] == "--cookies" && pair[1] == copy.as_os_str()));

@@ -27,12 +27,14 @@ SaveDock processes downloads and cookie files entirely on your device. The downl
 
 ## Local Development
 
-Prerequisites: [Node.js 20+](https://nodejs.org/), [Rust](https://rustup.rs/), and `ffmpeg` (on PATH or in `%LOCALAPPDATA%\SaveDock\bin\`).
+Development requires [Node.js 20+](https://nodejs.org/) and [Rust](https://rustup.rs/). The locked Windows dependencies require Rust 1.94 or later. Install `ffmpeg` on PATH or in `%LOCALAPPDATA%\dev.savedock.app\bin\`.
 
 ```bash
 npm install
 npm run tauri dev
 ```
+
+Run the frontend regression tests with `npm test` on Node.js 22.6+ and the backend tests with `cargo test --manifest-path src-tauri/Cargo.toml`.
 
 ## Production Build
 

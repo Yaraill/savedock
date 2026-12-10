@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { detectPlatformLabel, formatDuration, historyUrlKey, parseWebUrl, schedulePreview } from "./media";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { windowListeners } from "./windowListeners";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   CircleAlert,
@@ -41,58 +42,16 @@ function downloadOptions(settings: AppSettings): RetryOptions {
   };
 }
 
-function parseWebUrl(raw: string): URL | null {
-  try {
-    const url = new URL(raw.trim());
-    return url.protocol === "https:" || url.protocol === "http:" ? url : null;
-  } catch {
-    return null;
-  }
-}
-
-function detectPlatformLabel(url: URL | null): string {
-  if (!url) return "Genel";
-  const host = url.hostname.replace(/\.+$/, "");
-  const matches = (domain: string) => host === domain || host.endsWith(`.${domain}`);
-  if (host === "youtu.be" || matches("youtube.com")) return "YouTube";
-  if (matches("instagram.com")) return "Instagram";
-  if (matches("x.com") || matches("twitter.com")) return "X (Twitter)";
-  return "Genel";
-}
-
 function isFinished(status: TaskStatus): boolean {
   return status === "done" || status === "cancelled" || status === "error";
-}
-
-function historyUrlKey(url: URL): string {
-  const platform = detectPlatformLabel(url);
-  const query = new URLSearchParams(url.search);
-  for (const key of [...query.keys()]) {
-    if (
-      key.startsWith("utm_") || key === "fbclid" ||
-      (platform === "Instagram" && (key === "igsh" || key === "igshid")) ||
-      (platform === "YouTube" && key === "si")
-    ) {
-      query.delete(key);
-    }
-  }
-  query.sort();
-  const hostname = url.hostname.replace(/^www\./, "").replace(/\.+$/, "");
-  const port = url.port ? `:${url.port}` : "";
-  return `${url.protocol}//${hostname}${port}${url.pathname.replace(/\/+$/, "")}?${query.toString()}`;
-}
-
-function formatDuration(seconds: number): string {
-  const minutes = Math.floor(seconds / 60);
-  const parts = [minutes % 60, seconds % 60];
-  if (minutes >= 60) parts.unshift(Math.floor(minutes / 60));
-  return parts.map((part) => String(part).padStart(2, "0")).join(":");
 }
 
 export default function App() {
   const [url, setUrl] = useState("");
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const settingsDraft = useRef<AppSettings | null>(null);
+  const settingsEdit = useRef({ session: 0, revision: 0 });
+  const initialSettings = useRef<Promise<AppSettings & { editSession: number }> | null>(null);
   const instagramHelp = useRef<HTMLDialogElement>(null);
   const { quality, outputDir, browserCookies, cookiesFile, clipboardOn } = settings ?? defaultSettings;
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -127,7 +86,8 @@ export default function App() {
     const itemUrl = parseWebUrl(item.url);
     return itemUrl ? [historyUrlKey(itemUrl)] : [];
   })), [history]);
-  const previouslyDownloaded = parsedUrl !== null && historyKeys.has(historyUrlKey(parsedUrl));
+  const inputHistoryKey = useMemo(() => parsedUrl && historyUrlKey(parsedUrl), [parsedUrl]);
+  const previouslyDownloaded = inputHistoryKey !== null && historyKeys.has(inputHistoryKey);
   const platformLabel = url.trim() ? detectPlatformLabel(parsedUrl) : "Link bekleniyor";
   const showInstagramHint =
     parsedUrl !== null &&
@@ -138,20 +98,10 @@ export default function App() {
 
   useEffect(() => {
     if (!previewRequest) return;
-    let active = true;
-    const timer = window.setTimeout(() => {
-      void invoke<MediaMetadata>("fetch_metadata", previewRequest)
-        .then((metadata) => {
-          if (active) setMetadataResult({ request: previewRequest, metadata });
-        })
-        .catch(() => {
-          // Metadata is optional. Keep the download controls available.
-        });
-    }, 500);
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
+    return schedulePreview(
+      () => invoke<MediaMetadata>("fetch_metadata", previewRequest),
+      (metadata) => setMetadataResult({ request: previewRequest, metadata })
+    );
   }, [previewRequest]);
 
   useEffect(() => {
@@ -163,7 +113,7 @@ export default function App() {
     let clipboardDirty = false;
     let refreshingHistory = false;
     let historyDirty = false;
-    const unlisten: UnlistenFn[] = [];
+    const { register, close } = windowListeners();
     const reportError = (err: unknown) => {
       if (active) setErrorMsg(String(err));
     };
@@ -187,13 +137,6 @@ export default function App() {
             if (queueDirty) scheduleQueueRefresh();
           });
       }, 75);
-    };
-    const register = async <T,>(name: string, handler: (payload: T) => void) => {
-      const stop = await listen<T>(name, ({ payload }) => {
-        if (active) handler(payload);
-      });
-      if (active) unlisten.push(stop);
-      else stop();
     };
     const refreshHistory = async () => {
       historyDirty = true;
@@ -225,9 +168,11 @@ export default function App() {
     );
     void clipboardListener.then(loadPendingClipboardUrl).catch(reportError);
 
-    void invoke<AppSettings>("load_settings")
-      .then((saved) => {
+    initialSettings.current ??= invoke("load_settings", { forEditing: true });
+    void initialSettings.current
+      .then(({ editSession, ...saved }) => {
         if (!active) return;
+        settingsEdit.current.session = editSession;
         settingsDraft.current = saved;
         setSettings(saved);
       })
@@ -259,7 +204,7 @@ export default function App() {
     return () => {
       active = false;
       window.clearTimeout(refreshTimer);
-      unlisten.forEach((stop) => stop());
+      close();
     };
   }, []);
 
@@ -268,7 +213,8 @@ export default function App() {
     const next = { ...settingsDraft.current, ...change };
     settingsDraft.current = next;
     setSettings(next);
-    void invoke("save_settings", { settings: next }).catch(async (err) => {
+    const edit = { session: settingsEdit.current.session, revision: ++settingsEdit.current.revision };
+    void invoke("save_settings", { settings: next, edit }).catch(async (err) => {
       if (settingsDraft.current !== next) return;
       setErrorMsg(String(err));
       try {

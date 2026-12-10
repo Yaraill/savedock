@@ -4,6 +4,7 @@ mod metadata;
 mod router;
 mod runner;
 mod settings;
+mod storage;
 mod tray;
 mod updater;
 

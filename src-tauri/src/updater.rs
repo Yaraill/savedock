@@ -4,6 +4,8 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 use tauri::{AppHandle, Manager};
 #[cfg(windows)]
 use tokio::fs;
@@ -35,18 +37,21 @@ pub fn bin_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .app_local_data_dir()
         .map_err(|e| format!("Veri dizini alınamadı: {}", e))?
         .join("bin");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("bin klasörü oluşturulamadı: {}", e))?;
     Ok(dir)
 }
 
 pub fn resolve_binary(app: &AppHandle, base_name: &str) -> PathBuf {
+    binary_in(bin_dir(app).ok().as_deref(), base_name)
+}
+
+pub(crate) fn binary_in(dir: Option<&Path>, base_name: &str) -> PathBuf {
     let exe_name = if cfg!(target_os = "windows") {
         format!("{}.exe", base_name)
     } else {
         base_name.to_string()
     };
 
-    if let Ok(dir) = bin_dir(app) {
+    if let Some(dir) = dir {
         let local = dir.join(&exe_name);
         if local.is_file() {
             return local;
@@ -57,11 +62,15 @@ pub fn resolve_binary(app: &AppHandle, base_name: &str) -> PathBuf {
 
 async fn probe_version(bin: &Path, flag: &str) -> Option<String> {
     let mut cmd = Command::new(bin);
-    cmd.arg(flag);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(0x08000000);
-
-    let out = cmd.output().await.ok()?;
+    cmd.arg(flag)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut process = crate::runner::EngineProcess::spawn(cmd).await.ok()?;
+    let out = process
+        .output(Duration::from_secs(12), 64 * 1024)
+        .await
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -110,51 +119,71 @@ async fn download_atomic(
     }
 
     let total = resp.content_length();
-    let tmp_path = dest.with_extension("tmp");
-    let result = async {
-        let mut file = fs::File::create(&tmp_path)
+    let dir = dest.parent().ok_or("Motor klasörü bulunamadı.")?;
+    let (temp, tmp_path) = tempfile::Builder::new()
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .map_err(|e| format!("Geçici dosya açılamadı: {e}"))?
+        .into_parts();
+    let mut file = fs::File::from_std(temp);
+    let mut downloaded: u64 = 0;
+    let mut last_pct: u8 = 0;
+    let mut stream = resp.bytes_stream();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("Akış hatası: {e}"))?;
+        file.write_all(&chunk)
             .await
-            .map_err(|e| format!("Geçici dosya açılamadı: {e}"))?;
-        let mut downloaded: u64 = 0;
-        let mut last_pct: u8 = 0;
-        let mut stream = resp.bytes_stream();
+            .map_err(|e| format!("Yazma hatası: {e}"))?;
+        downloaded += chunk.len() as u64;
 
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|e| format!("Akış hatası: {e}"))?;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| format!("Yazma hatası: {e}"))?;
-            downloaded += chunk.len() as u64;
-
-            if let Some(t) = total {
-                let pct = ((downloaded * 100) / t.max(1)).min(100) as u8;
-                if pct >= last_pct.saturating_add(5) || (pct == 100 && last_pct < 100) {
-                    last_pct = pct;
-                    crate::tray::emit_to_main(
-                        app,
-                        "engine-update-progress",
-                        EngineProgress {
-                            engine: engine.into(),
-                            message: format!("{engine} indiriliyor..."),
-                            percent: Some(pct),
-                        },
-                    );
-                }
+        if let Some(t) = total {
+            let pct = ((downloaded * 100) / t.max(1)).min(100) as u8;
+            if pct >= last_pct.saturating_add(5) || (pct == 100 && last_pct < 100) {
+                last_pct = pct;
+                crate::tray::emit_to_main(
+                    app,
+                    "engine-update-progress",
+                    EngineProgress {
+                        engine: engine.into(),
+                        message: format!("{engine} indiriliyor..."),
+                        percent: Some(pct),
+                    },
+                );
             }
         }
-
-        file.flush().await.map_err(|e| e.to_string())?;
-        drop(file);
-        fs::rename(&tmp_path, dest)
-            .await
-            .map_err(|e| format!("{engine} dosyası değiştirilemedi: {e}"))
     }
-    .await;
 
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp_path).await;
+    file.flush().await.map_err(|e| e.to_string())?;
+    drop(file);
+    install_engine(tmp_path, dest, total)
+        .map_err(|e| format!("{engine} dosyası değiştirilemedi: {e}"))
+}
+
+#[cfg(windows)]
+fn install_engine(
+    temp: tempfile::TempPath,
+    dest: &Path,
+    expected: Option<u64>,
+) -> std::io::Result<()> {
+    use std::io::{self, Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(&temp)?;
+    let size = file.metadata()?.len();
+    let mut header = [0; 64];
+    file.read_exact(&mut header)?;
+    let offset = u32::from_le_bytes(header[60..64].try_into().expect("four-byte PE offset"));
+    file.seek(SeekFrom::Start(offset.into()))?;
+    let mut signature = [0; 4];
+    file.read_exact(&mut signature)?;
+    if expected.is_some_and(|n| n != size) || &header[..2] != b"MZ" || &signature != b"PE\0\0" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Motor dosyası eksik veya geçersiz.",
+        ));
     }
-    result
+    drop(file);
+    temp.persist(dest)?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -201,6 +230,9 @@ pub async fn update_core_engines(app: AppHandle) -> Result<(), String> {
         .try_lock()
         .map_err(|_| "Motor güncellemesi zaten devam ediyor.".to_string())?;
     let dir = bin_dir(&app)?;
+    fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| format!("bin klasörü oluşturulamadı: {e}"))?;
     let client = reqwest::Client::new();
     let gallery_url = gallery_release_url(&client).await?;
 
@@ -227,4 +259,38 @@ pub async fn update_core_engines(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn update_core_engines() -> Result<(), String> {
     Err("Motor güncellemesi yalnızca Windows'ta destekleniyor.".into())
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_partial_or_non_executable_updates_preserve_the_installed_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("engine.exe");
+        std::fs::write(&dest, b"old engine").unwrap();
+        let mut header = [0; 68];
+        header[..2].copy_from_slice(b"MZ");
+        header[60] = 64;
+        header[64..].copy_from_slice(b"PE\0\0");
+        for (bytes, expected, valid) in [
+            (&[][..], None, false),
+            (&[b'x'; 68][..], None, false),
+            (&header[..64], None, false),
+            (&header[..], Some(100), false),
+            (&header[..], Some(68), true),
+        ] {
+            let temp = tempfile::NamedTempFile::new_in(dir.path())
+                .unwrap()
+                .into_temp_path();
+            std::fs::write(&temp, bytes).unwrap();
+            assert_eq!(install_engine(temp, &dest, expected).is_ok(), valid);
+            assert_eq!(
+                std::fs::read(&dest).unwrap(),
+                if valid { bytes } else { b"old engine" }
+            );
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
 }
