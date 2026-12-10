@@ -344,14 +344,15 @@ fn download_error(
     message
 }
 
-struct RunningDownload {
-    child: Child,
+pub(crate) struct EngineProcess {
+    pub(crate) child: Child,
     #[cfg(windows)]
     job: Option<WindowsJob>,
 }
 
-impl RunningDownload {
-    async fn spawn(mut cmd: Command) -> io::Result<Self> {
+impl EngineProcess {
+    pub(crate) async fn spawn(mut cmd: Command) -> io::Result<Self> {
+        cmd.kill_on_drop(true);
         #[cfg(windows)]
         let job = {
             cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
@@ -374,7 +375,7 @@ impl RunningDownload {
         })
     }
 
-    async fn terminate(&mut self) -> io::Result<()> {
+    pub(crate) async fn terminate(&mut self) -> io::Result<()> {
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
             let terminated = job.terminate();
@@ -398,10 +399,9 @@ async fn run_download(
         .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
 
-    let mut process = match RunningDownload::spawn(cmd).await {
+    let mut process = match EngineProcess::spawn(cmd).await {
         Ok(process) => process,
         Err(e) => {
             return (
@@ -785,7 +785,7 @@ mod tests {
                     .env(FIXTURE_MODE, mode)
                     .stdout(Stdio::piped())
                     .kill_on_drop(true);
-                let mut process = RunningDownload::spawn(cmd).await.unwrap();
+                let mut process = EngineProcess::spawn(cmd).await.unwrap();
                 let mut stdout = BufReader::new(process.child.stdout.take().unwrap()).lines();
                 let helper_pid = timeout(Duration::from_secs(5), async {
                     while let Some(line) = stdout.next_line().await.unwrap() {

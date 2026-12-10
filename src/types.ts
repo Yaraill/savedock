@@ -42,6 +42,13 @@ export interface EngineProgress {
   percent: number | null;
 }
 
+export interface MediaMetadata {
+  title: string;
+  uploader: string | null;
+  duration_seconds: number | null;
+  thumbnail_url: string | null;
+}
+
 export interface ClipboardLinkEvent {
   url: string;
   platform: Platform;

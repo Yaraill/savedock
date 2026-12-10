@@ -52,9 +52,19 @@ pub struct EngineCommand {
     pub target_dir: PathBuf,
 }
 
-fn add_cookie_args(args: &mut Vec<OsString>, cookie_file: Option<&str>, browser: Option<&str>) {
+pub(crate) fn clean_cookie_file(path: Option<&str>) -> Option<&Path> {
+    path.map(|path| path.trim_matches(|c: char| c.is_whitespace() || c == '"'))
+        .filter(|path| !path.is_empty())
+        .map(Path::new)
+}
+
+pub(crate) fn add_cookie_args(
+    args: &mut Vec<OsString>,
+    cookie_file: Option<&Path>,
+    browser: Option<&str>,
+) {
     if let Some(path) = cookie_file {
-        args.extend(["--cookies".into(), path.into()]);
+        args.extend(["--cookies".into(), path.as_os_str().into()]);
     } else if let Some(browser) = browser {
         args.extend(["--cookies-from-browser".into(), browser.into()]);
     }
@@ -99,12 +109,8 @@ pub fn build_command(
 ) -> Result<EngineCommand, String> {
     let (parsed, platform) = classify_url(&req.url)?;
     let url_arg = OsString::from(parsed.as_str());
-    let cookie_file = req
-        .cookies_file
-        .as_deref()
-        .map(|path| path.trim_matches(|c: char| c.is_whitespace() || c == '"'))
-        .filter(|path| !path.is_empty());
-    if cookie_file.is_some_and(|path| !Path::new(path).is_file()) {
+    let cookie_file = clean_cookie_file(req.cookies_file.as_deref());
+    if cookie_file.is_some_and(|path| !path.is_file()) {
         return Err("Belirtilen cookies.txt dosyası bulunamadı.".into());
     }
     let browser = req.browser_cookies.as_deref();

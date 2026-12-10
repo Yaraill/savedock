@@ -1,5 +1,6 @@
 mod clipboard;
 mod history;
+mod metadata;
 mod router;
 mod runner;
 mod settings;
@@ -11,6 +12,7 @@ use clipboard::{
     take_pending_clipboard_url, ClipboardWatcherState,
 };
 use history::{clear_history, get_history, remove_history_item, HistoryStore};
+use metadata::fetch_metadata;
 use runner::{
     cancel_download, clear_finished_tasks, enqueue_download, get_queue, open_download_folder,
     retry_download, DownloadManager,
@@ -56,6 +58,7 @@ pub fn run() {
             get_history,
             remove_history_item,
             clear_history,
+            fetch_metadata,
         ])
         .build(tauri::generate_context!())
         .expect("SaveDock başlatılamadı");

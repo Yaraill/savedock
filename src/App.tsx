@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  CircleAlert,
   ClipboardCheck,
   Download,
   FolderOpen,
@@ -18,6 +19,7 @@ import type {
   EngineInfo,
   EngineProgress,
   HistoryItem,
+  MediaMetadata,
   QueueItem,
   RetryOptions,
   TaskStatus,
@@ -80,6 +82,13 @@ function historyUrlKey(url: URL): string {
   return `${url.protocol}//${hostname}${port}${url.pathname.replace(/\/+$/, "")}?${query.toString()}`;
 }
 
+function formatDuration(seconds: number): string {
+  const minutes = Math.floor(seconds / 60);
+  const parts = [minutes % 60, seconds % 60];
+  if (minutes >= 60) parts.unshift(Math.floor(minutes / 60));
+  return parts.map((part) => String(part).padStart(2, "0")).join(":");
+}
+
 export default function App() {
   const [url, setUrl] = useState("");
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -101,6 +110,19 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const parsedUrl = useMemo(() => parseWebUrl(url), [url]);
+  const settingsReady = settings !== null;
+  const previewUrl = parsedUrl?.href;
+  const previewRequest = useMemo(
+    () => settingsReady && previewUrl
+      ? { url: previewUrl, browserCookies: browserCookies || null, cookiesFile: cookiesFile.trim() || null }
+      : null,
+    [settingsReady, previewUrl, browserCookies, cookiesFile]
+  );
+  const [metadataResult, setMetadataResult] = useState<{
+    request: NonNullable<typeof previewRequest>;
+    metadata: MediaMetadata;
+  } | null>(null);
+  const preview = metadataResult?.request === previewRequest ? metadataResult.metadata : null;
   const historyKeys = useMemo(() => new Set((history ?? []).flatMap((item) => {
     const itemUrl = parseWebUrl(item.url);
     return itemUrl ? [historyUrlKey(itemUrl)] : [];
@@ -113,6 +135,24 @@ export default function App() {
     /\/(?:p|stories)\//i.test(parsedUrl.pathname) &&
     !browserCookies.trim() &&
     !cookiesFile.trim();
+
+  useEffect(() => {
+    if (!previewRequest) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void invoke<MediaMetadata>("fetch_metadata", previewRequest)
+        .then((metadata) => {
+          if (active) setMetadataResult({ request: previewRequest, metadata });
+        })
+        .catch(() => {
+          // Metadata is optional. Keep the download controls available.
+        });
+    }, 500);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [previewRequest]);
 
   useEffect(() => {
     let active = true;
@@ -419,8 +459,39 @@ export default function App() {
           </button>
         </div>
 
+        {preview && (
+          <div className="flex items-center gap-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-2.5">
+            {preview.thumbnail_url && (
+              <img
+                key={preview.thumbnail_url}
+                src={preview.thumbnail_url}
+                referrerPolicy="no-referrer"
+                alt=""
+                onError={(event) => { event.currentTarget.hidden = true; }}
+                className="aspect-video w-24 shrink-0 rounded-md object-cover"
+              />
+            )}
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm font-medium text-zinc-100" title={preview.title}>
+                {preview.title}
+              </p>
+              {(preview.uploader || preview.duration_seconds !== null) && (
+                <div className="mt-0.5 flex items-center gap-2 text-xs text-zinc-400">
+                  {preview.uploader && <span className="truncate" title={preview.uploader}>{preview.uploader}</span>}
+                  {preview.duration_seconds !== null && (
+                    <span className="shrink-0 tabular-nums">{formatDuration(preview.duration_seconds)}</span>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {previouslyDownloaded && (
-          <p className="text-xs text-zinc-400">Bu bağlantı daha önce indirildi.</p>
+          <p className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-300">
+            <CircleAlert aria-hidden="true" className="size-3.5 shrink-0" />
+            Bu bağlantı daha önce indirildi.
+          </p>
         )}
 
         {showInstagramHint && (
