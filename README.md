@@ -12,6 +12,18 @@ Supports **YouTube**, **Instagram** (posts, carousels, reels, stories), and **X 
 - **Ultra-Low Background Footprint:** Closing the window destroys the WebView while keeping the Rust core in the System Tray (~15 MB RAM).
 - **Zero-CPU Clipboard Watcher:** Opt-in OS-event listener (`clipboard-master`) that detects copied YouTube/Instagram/X links without polling.
 - **Built-in Engine Updater:** Downloads and updates `yt-dlp` and `gallery-dl` into the local app data directory with one click.
+- **Persistent Settings** keep your quality, download folder, cookie source, and clipboard watcher preferences across restarts.
+- **Native File and Folder Pickers** let you select a `cookies.txt` file or download folder from your desktop.
+- **Windows Process-Tree Cancellation** uses a Win32 Job Object to stop the download engine and helpers such as `ffmpeg` together.
+
+## Instagram Photos & Stories (Authentication Note)
+
+Instagram photo posts (`/p/`) and stories (`/stories/`) may return `401 Unauthorized` when Instagram requires a signed-in session. A secondary Instagram account is recommended to keep this session separate from your main account.
+
+- **Firefox** is the simplest option. Sign in to Instagram in Firefox, select **Firefox** under **Kesit / Çerez / Klasör → Tarayıcı Çerezi**, then paste the link and download it.
+- **Chrome, Brave, or Edge** can use a local `cookies.txt` file. Open `instagram.com` while signed in, export the current site's cookies with **Get cookies.txt LOCALLY**, and select the file via **Gözat** next to `cookies.txt` in SaveDock. [Get cookies.txt LOCALLY on the Chrome Web Store](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc)
+
+SaveDock processes downloads and cookie files entirely on your device. The download engine connects directly to Instagram and sends the session cookies needed to authenticate.
 
 ## Local Development
 

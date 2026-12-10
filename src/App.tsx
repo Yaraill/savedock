@@ -38,19 +38,22 @@ function downloadOptions(settings: AppSettings): RetryOptions {
   };
 }
 
-function detectPlatformLabel(raw: string): string {
-  if (!raw.trim()) return "Link bekleniyor";
+function parseWebUrl(raw: string): URL | null {
   try {
     const url = new URL(raw.trim());
-    if (url.protocol !== "https:" && url.protocol !== "http:") return "Genel";
-    const host = url.hostname.replace(/\.+$/, "");
-    const matches = (domain: string) => host === domain || host.endsWith(`.${domain}`);
-    if (host === "youtu.be" || matches("youtube.com")) return "YouTube";
-    if (matches("instagram.com")) return "Instagram";
-    if (matches("x.com") || matches("twitter.com")) return "X (Twitter)";
+    return url.protocol === "https:" || url.protocol === "http:" ? url : null;
   } catch {
-    return "Genel";
+    return null;
   }
+}
+
+function detectPlatformLabel(url: URL | null): string {
+  if (!url) return "Genel";
+  const host = url.hostname.replace(/\.+$/, "");
+  const matches = (domain: string) => host === domain || host.endsWith(`.${domain}`);
+  if (host === "youtu.be" || matches("youtube.com")) return "YouTube";
+  if (matches("instagram.com")) return "Instagram";
+  if (matches("x.com") || matches("twitter.com")) return "X (Twitter)";
   return "Genel";
 }
 
@@ -62,6 +65,7 @@ export default function App() {
   const [url, setUrl] = useState("");
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const settingsDraft = useRef<AppSettings | null>(null);
+  const instagramHelp = useRef<HTMLDialogElement>(null);
   const { quality, outputDir, browserCookies, cookiesFile, clipboardOn } = settings ?? defaultSettings;
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [clipStart, setClipStart] = useState("");
@@ -75,7 +79,14 @@ export default function App() {
   const [engineMsg, setEngineMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const platformLabel = useMemo(() => detectPlatformLabel(url), [url]);
+  const parsedUrl = useMemo(() => parseWebUrl(url), [url]);
+  const platformLabel = url.trim() ? detectPlatformLabel(parsedUrl) : "Link bekleniyor";
+  const showInstagramHint =
+    parsedUrl !== null &&
+    platformLabel === "Instagram" &&
+    /\/(?:p|stories)\//i.test(parsedUrl.pathname) &&
+    !browserCookies.trim() &&
+    !cookiesFile.trim();
 
   useEffect(() => {
     let active = true;
@@ -260,6 +271,18 @@ export default function App() {
     }
   };
 
+  const instagramHelpButton = (
+    <button
+      type="button"
+      aria-haspopup="dialog"
+      aria-controls="instagram-help"
+      onClick={() => instagramHelp.current?.showModal()}
+      className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-zinc-300 underline underline-offset-2 hover:text-white focus-visible:outline-2 focus-visible:outline-zinc-400"
+    >
+      Nasıl Yapılır?
+    </button>
+  );
+
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 p-6 flex flex-col gap-5 select-none">
       <header className="flex items-center justify-between">
@@ -342,6 +365,13 @@ export default function App() {
           </button>
         </div>
 
+        {showInstagramHint && (
+          <div className="flex flex-wrap items-center gap-x-2 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-400">
+            <p>Instagram fotoğraf/hikayeleri için oturum gerekir.</p>
+            {instagramHelpButton}
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex gap-1.5 bg-zinc-950 p-1 rounded-lg border border-zinc-800">
             {(
@@ -411,9 +441,12 @@ export default function App() {
                 <option value="firefox">Firefox</option>
                 <option value="brave">Brave</option>
               </select>
-              <label className="mt-1 text-zinc-400" htmlFor="cookies-file">
-                cookies.txt dosya yolu
-              </label>
+              <div className="mt-1 flex flex-wrap items-center gap-x-1">
+                <label className="text-zinc-400" htmlFor="cookies-file">
+                  cookies.txt dosya yolu
+                </label>
+                {instagramHelpButton}
+              </div>
               <div className="flex gap-1.5">
                 <input
                   id="cookies-file"
@@ -559,6 +592,48 @@ export default function App() {
           ))
         )}
       </section>
+
+      <dialog
+        ref={instagramHelp}
+        id="instagram-help"
+        aria-labelledby="instagram-help-title"
+        className="m-auto max-h-[calc(100dvh_-_2rem)] w-[calc(100%_-_2rem)] max-w-lg overflow-y-auto rounded-xl border border-zinc-700 bg-zinc-900 p-5 text-zinc-100 shadow-2xl backdrop:bg-black/70"
+      >
+        <div className="flex items-center justify-between gap-3">
+          <h2 id="instagram-help-title" className="text-base font-semibold">
+            Instagram oturumu nasıl bağlanır?
+          </h2>
+          <button
+            type="button"
+            aria-label="Kapat"
+            onClick={() => instagramHelp.current?.close()}
+            className="shrink-0 rounded-md p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-white focus-visible:outline-2 focus-visible:outline-zinc-400"
+          >
+            <X className="size-4" />
+          </button>
+        </div>
+        <div className="mt-4 space-y-4 text-sm">
+          <section>
+            <h3 className="font-medium">Yol 1 — Firefox (En Kolay)</h3>
+            <ol className="mt-1 list-decimal space-y-1 pl-5 text-zinc-300">
+              <li>Firefox’ta Instagram’a, tercihen yedek bir hesapla, giriş yapın.</li>
+              <li><strong>Kesit / Çerez / Klasör</strong> bölümündeki <strong>Tarayıcı Çerezi</strong> menüsünden <strong>Firefox</strong> seçin.</li>
+              <li>Linki yapıştırıp indirin.</li>
+            </ol>
+          </section>
+          <section>
+            <h3 className="font-medium">Yol 2 — Chrome / Brave / Edge (<code>cookies.txt</code>)</h3>
+            <ol className="mt-1 list-decimal space-y-1 pl-5 text-zinc-300">
+              <li>Tarayıcıya <strong>Get cookies.txt LOCALLY</strong> eklentisini kurun.</li>
+              <li><code>instagram.com</code> açıkken eklentide <strong>Export</strong> düğmesine basıp dosyayı bilgisayarınıza kaydedin.</li>
+              <li>SaveDock’ta <code>cookies.txt</code> yanındaki <strong>Gözat</strong> düğmesiyle dosyayı seçin.</li>
+            </ol>
+          </section>
+        </div>
+        <p className="mt-4 border-t border-zinc-800 pt-3 text-xs text-zinc-400">
+          Çerez dosyası cihazınızda kalır. Oturum çerezleri yalnızca Instagram’a kimlik doğrulama için iletilir.
+        </p>
+      </dialog>
     </div>
   );
 }
