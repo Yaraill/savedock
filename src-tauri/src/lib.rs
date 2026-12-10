@@ -7,7 +7,10 @@ mod updater;
 use clipboard::{
     get_clipboard_watcher, set_clipboard_watcher, spawn_clipboard_listener, ClipboardWatcherState,
 };
-use runner::{cancel_download, enqueue_download, DownloadManager};
+use runner::{
+    cancel_download, clear_finished_tasks, enqueue_download, get_queue, open_download_folder,
+    DownloadManager,
+};
 use std::sync::Arc;
 use tauri::RunEvent;
 use updater::{check_engines, update_core_engines};
@@ -28,6 +31,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             enqueue_download,
             cancel_download,
+            get_queue,
+            clear_finished_tasks,
+            open_download_folder,
             check_engines,
             update_core_engines,
             get_clipboard_watcher,

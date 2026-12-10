@@ -16,11 +16,7 @@ export interface DownloadRequest {
   clip_end: string | null;
 }
 
-export interface ProgressPayload {
-  task_id: string;
-  status: "queued" | "running" | "done" | "cancelled" | "error";
-  line: string;
-}
+export type TaskStatus = "queued" | "running" | "done" | "cancelled" | "error";
 
 export interface EngineInfo {
   name: string;
@@ -41,12 +37,12 @@ export interface ClipboardLinkEvent {
 }
 
 export interface QueueItem {
-  taskId: string;
+  task_id: string;
   url: string;
-  platformLabel: string;
+  platform_label: string;
   quality: QualityMode;
-  accepted: boolean;
-  status: ProgressPayload["status"];
+  status: TaskStatus;
   percent: number;
-  lastLine: string;
+  last_line: string;
+  target_dir: string;
 }

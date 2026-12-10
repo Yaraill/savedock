@@ -5,6 +5,7 @@ import { downloadDir, join } from "@tauri-apps/api/path";
 import {
   ClipboardCheck,
   Download,
+  FolderOpen,
   RefreshCw,
   Scissors,
   SlidersHorizontal,
@@ -15,9 +16,9 @@ import type {
   DownloadRequest,
   EngineInfo,
   EngineProgress,
-  ProgressPayload,
   QualityMode,
   QueueItem,
+  TaskStatus,
 } from "./types";
 
 function detectPlatformLabel(raw: string): string {
@@ -36,11 +37,8 @@ function detectPlatformLabel(raw: string): string {
   return "Genel";
 }
 
-function parsePercent(line: string, prev: number): number {
-  const match = line.match(/(\d{1,3}(?:\.\d+)?)%/);
-  if (!match) return prev;
-  const val = Math.round(Number(match[1]));
-  return Number.isFinite(val) ? Math.min(100, Math.max(0, val)) : prev;
+function isFinished(status: TaskStatus): boolean {
+  return status === "done" || status === "cancelled" || status === "error";
 }
 
 export default function App() {
@@ -57,6 +55,7 @@ export default function App() {
   const [clipboardReady, setClipboardReady] = useState(false);
   const [listenersReady, setListenersReady] = useState(false);
   const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [queueReady, setQueueReady] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const [updatingEngines, setUpdatingEngines] = useState(false);
   const [engineMsg, setEngineMsg] = useState<string | null>(null);
@@ -66,9 +65,33 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
+    let refreshTimer: number | undefined;
+    let refreshingQueue = false;
+    let queueDirty = false;
     const unlisten: UnlistenFn[] = [];
     const reportError = (err: unknown) => {
       if (active) setErrorMsg(String(err));
+    };
+    const scheduleQueueRefresh = () => {
+      queueDirty = true;
+      if (!active || refreshingQueue || refreshTimer !== undefined) return;
+      // Batch engine output and keep only one snapshot request in flight.
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined;
+        refreshingQueue = true;
+        queueDirty = false;
+        void invoke<QueueItem[]>("get_queue")
+          .then((items) => {
+            if (!active) return;
+            setQueue(items);
+            setQueueReady(true);
+          })
+          .catch(reportError)
+          .finally(() => {
+            refreshingQueue = false;
+            if (queueDirty) scheduleQueueRefresh();
+          });
+      }, 75);
     };
     const register = async <T,>(name: string, handler: (payload: T) => void) => {
       const stop = await listen<T>(name, ({ payload }) => {
@@ -94,24 +117,8 @@ export default function App() {
       .catch(reportError);
 
     void Promise.all([
-      register<ProgressPayload>("download-progress", ({ task_id, status, line }) => {
-        setQueue((prev) =>
-          prev.map((item) =>
-            item.taskId === task_id
-              ? {
-                  ...item,
-                  accepted: true,
-                  status,
-                  lastLine: line,
-                  percent:
-                    status === "done" ? 100 :
-                    status === "running" ? parsePercent(line, item.percent) :
-                    item.percent,
-                }
-              : item
-          )
-        );
-      }),
+      register("download-progress", scheduleQueueRefresh),
+      register("download-queue-cleared", scheduleQueueRefresh),
       register<ClipboardLinkEvent>("clipboard-link-detected", ({ url }) => setUrl(url)),
       register<EngineProgress>("engine-update-progress", ({ message, percent }) => {
         const pct = percent !== null ? ` (${percent}%)` : "";
@@ -119,7 +126,9 @@ export default function App() {
       }),
     ])
       .then(() => {
-        if (active) setListenersReady(true);
+        if (!active) return;
+        setListenersReady(true);
+        scheduleQueueRefresh();
       })
       .catch(reportError);
 
@@ -131,6 +140,7 @@ export default function App() {
 
     return () => {
       active = false;
+      window.clearTimeout(refreshTimer);
       unlisten.forEach((stop) => stop());
     };
   }, []);
@@ -179,25 +189,10 @@ export default function App() {
       clip_end: clipEnd.trim() || null,
     };
 
-    const taskId = crypto.randomUUID();
-    setQueue((prev) => [
-      {
-        taskId,
-        url: trimmed,
-        platformLabel: detectPlatformLabel(trimmed),
-        quality,
-        accepted: false,
-        status: "queued",
-        percent: 0,
-        lastLine: "Kuyruğa ekleniyor...",
-      },
-      ...prev,
-    ]);
     try {
-      await invoke("enqueue_download", { req, clientTaskId: taskId });
+      await invoke("enqueue_download", { req });
       setUrl((current) => current === url ? "" : current);
     } catch (err) {
-      setQueue((prev) => prev.filter((item) => item.taskId !== taskId));
       setErrorMsg(String(err));
     }
   };
@@ -380,31 +375,52 @@ export default function App() {
       </section>
 
       <section className="flex-1 flex flex-col gap-2 overflow-y-auto">
+        {queue.some((item) => isFinished(item.status)) && (
+          <button
+            onClick={() => void invoke("clear_finished_tasks").catch((err) => setErrorMsg(String(err)))}
+            className="self-end rounded-md border border-zinc-800 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+          >
+            Tamamlananları Temizle
+          </button>
+        )}
         {queue.length === 0 ? (
           <div className="flex-1 flex items-center justify-center border border-dashed border-zinc-800 rounded-xl text-xs text-zinc-500">
-            Henüz indirme yok. Link yapıştırıp Enter'a basabilirsin.
+            {queueReady ? "Henüz indirme yok. Link yapıştırıp Enter'a basabilirsin." : "Kuyruk yükleniyor..."}
           </div>
         ) : (
           queue.map((item) => (
             <div
-              key={item.taskId}
+              key={item.task_id}
               className="bg-zinc-900/60 border border-zinc-800 rounded-lg p-3 flex flex-col gap-2"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0 flex items-center gap-2">
                   <span className="text-[11px] px-2 py-0.5 rounded bg-zinc-800 text-zinc-300 shrink-0">
-                    {item.platformLabel}
+                    {item.platform_label}
                   </span>
                   <span className="text-xs text-zinc-200 truncate">{item.url}</span>
                 </div>
 
-                {item.accepted && (item.status === "queued" || item.status === "running") && (
+                {!isFinished(item.status) && (
                   <button
-                    onClick={() => handleCancel(item.taskId)}
+                    onClick={() => handleCancel(item.task_id)}
                     className="text-zinc-400 hover:text-red-400 p-1"
                     title="İptal et"
                   >
                     <X className="w-4 h-4" />
+                  </button>
+                )}
+                {item.status === "done" && (
+                  <button
+                    onClick={() =>
+                      void invoke("open_download_folder", { path: item.target_dir }).catch((err) =>
+                        setErrorMsg(String(err))
+                      )
+                    }
+                    className="flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Klasörde Göster
                   </button>
                 )}
               </div>
@@ -425,9 +441,9 @@ export default function App() {
               <div className="flex items-center justify-between text-[11px] text-zinc-400">
                 <span
                   className={item.status === "error" ? "break-words max-w-[80%]" : "truncate max-w-[80%]"}
-                  title={item.lastLine}
+                  title={item.last_line}
                 >
-                  {item.lastLine}
+                  {item.last_line}
                 </span>
                 <span>{item.percent}%</span>
               </div>

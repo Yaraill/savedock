@@ -1,48 +1,154 @@
-use crate::router::{build_command, DownloadRequest, EngineCommand};
+#[cfg(windows)]
+mod windows_job;
+
+use crate::router::{build_command, DownloadRequest, EngineCommand, QualityMode};
 use crate::updater::resolve_binary;
 use serde::Serialize;
-use std::collections::{hash_map::Entry, HashMap};
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
-use tokio::sync::{oneshot, Mutex, Semaphore};
+use tokio::process::{Child, Command};
+use tokio::sync::{oneshot, Semaphore};
 use uuid::Uuid;
+#[cfg(windows)]
+use windows_job::WindowsJob;
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 
-type CancelTokens = Mutex<HashMap<Uuid, Option<oneshot::Sender<()>>>>;
-
+#[derive(Clone)]
 pub struct DownloadManager {
     semaphore: Arc<Semaphore>,
-    cancel_tokens: Arc<CancelTokens>,
+    queue: Arc<Mutex<Vec<QueueEntry>>>,
 }
 
 impl DownloadManager {
     pub fn new(max_concurrent: usize) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
-            cancel_tokens: Arc::new(Mutex::new(HashMap::new())),
+            queue: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn publish(&self, app: &AppHandle, task_id: &str, status: TaskStatus, line: &str) {
+        let progress = {
+            let mut queue = self.queue.lock().expect("download queue lock poisoned");
+            let Some(entry) = queue.iter_mut().find(|entry| entry.item.task_id == task_id) else {
+                return;
+            };
+            entry.item.update(status, line);
+            if status.is_finished() {
+                entry.cancel = None;
+            }
+            entry.item.progress()
+        };
+        let _ = app.emit("download-progress", progress);
+    }
+
+    fn remove_finished(&self) -> bool {
+        let mut queue = self.queue.lock().expect("download queue lock poisoned");
+        let previous_count = queue.len();
+        queue.retain(|entry| !entry.item.status.is_finished());
+        previous_count != queue.len()
+    }
+}
+
+struct QueueEntry {
+    item: QueueItem,
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Done,
+    Cancelled,
+    Error,
+}
+
+impl TaskStatus {
+    fn is_finished(self) -> bool {
+        matches!(self, Self::Done | Self::Cancelled | Self::Error)
     }
 }
 
 #[derive(Clone, Serialize)]
-struct ProgressPayload<'a> {
-    task_id: &'a str,
-    status: &'a str,
-    line: &'a str,
+pub struct QueueItem {
+    task_id: String,
+    url: String,
+    platform_label: &'static str,
+    quality: QualityMode,
+    status: TaskStatus,
+    percent: u8,
+    last_line: String,
+    target_dir: PathBuf,
 }
 
-fn emit_progress(app: &AppHandle, task_id: &str, status: &str, line: &str) {
-    let _ = app.emit(
-        "download-progress",
+impl QueueItem {
+    fn update(&mut self, status: TaskStatus, line: &str) {
+        self.status = status;
+        self.last_line.clear();
+        self.last_line.push_str(line);
+        match status {
+            TaskStatus::Done => self.percent = 100,
+            TaskStatus::Running => {
+                if let Some(percent) = parse_percent(line) {
+                    self.percent = percent;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn progress(&self) -> ProgressPayload {
         ProgressPayload {
-            task_id,
-            status,
-            line,
-        },
-    );
+            task_id: self.task_id.clone(),
+            status: self.status,
+            percent: self.percent,
+            line: self.last_line.clone(),
+        }
+    }
+}
+
+fn parse_percent(line: &str) -> Option<u8> {
+    line.match_indices('%').find_map(|(index, _)| {
+        let number = line[..index]
+            .rsplit(|c: char| !c.is_ascii_digit() && c != '.')
+            .next()?;
+        let value = number.parse::<f64>().ok()?;
+        Some(value.round().clamp(0.0, 100.0) as u8)
+    })
+}
+
+#[derive(Clone, Serialize)]
+struct ProgressPayload {
+    task_id: String,
+    status: TaskStatus,
+    percent: u8,
+    line: String,
+}
+
+#[tauri::command]
+pub fn get_queue(state: State<'_, DownloadManager>) -> Vec<QueueItem> {
+    state
+        .queue
+        .lock()
+        .expect("download queue lock poisoned")
+        .iter()
+        .rev()
+        .map(|entry| entry.item.clone())
+        .collect()
+}
+
+#[tauri::command]
+pub fn clear_finished_tasks(app: AppHandle, state: State<'_, DownloadManager>) {
+    if state.remove_finished() {
+        let _ = app.emit("download-queue-cleared", ());
+    }
 }
 
 #[tauri::command]
@@ -56,52 +162,116 @@ pub async fn enqueue_download(
     let local_ffmpeg = ffmpeg_path.is_absolute().then_some(ffmpeg_path.as_path());
     let engine_cmd = build_command(&req, local_ffmpeg)?;
     let binary_path = resolve_binary(&app, engine_cmd.binary);
-    let id = match client_task_id {
+    let task_id = match client_task_id {
         Some(id) => Uuid::parse_str(&id).map_err(|_| "Geçersiz indirme kimliği.".to_string())?,
         None => Uuid::new_v4(),
-    };
-    let task_id = id.to_string();
+    }
+    .to_string();
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
-    match state.cancel_tokens.lock().await.entry(id) {
-        Entry::Vacant(entry) => entry.insert(Some(cancel_tx)),
-        Entry::Occupied(_) => return Err("Bu indirme kimliği zaten kullanılıyor.".into()),
+    let progress = {
+        let mut queue = state.queue.lock().expect("download queue lock poisoned");
+        if queue.iter().any(|entry| entry.item.task_id == task_id) {
+            return Err("Bu indirme kimliği zaten kullanılıyor.".into());
+        }
+        let entry = QueueEntry {
+            item: QueueItem {
+                task_id: task_id.clone(),
+                url: req.url.trim().into(),
+                platform_label: engine_cmd.platform.label(),
+                quality: req.quality,
+                status: TaskStatus::Queued,
+                percent: 0,
+                last_line: "Kuyruğa eklendi...".into(),
+                target_dir: engine_cmd.target_dir.clone(),
+            },
+            cancel: Some(cancel_tx),
+        };
+        let progress = entry.item.progress();
+        queue.push(entry);
+        progress
     };
+    let _ = app.emit("download-progress", progress);
 
-    let sem = Arc::clone(&state.semaphore);
-    let tokens = Arc::clone(&state.cancel_tokens);
+    let manager = state.inner().clone();
     let worker_id = task_id.clone();
-    emit_progress(&app, &task_id, "queued", "Kuyruğa eklendi...");
 
     tauri::async_runtime::spawn(async move {
-        let result = tokio::select! {
+        let (status, line) = tokio::select! {
             biased;
             _ = &mut cancel_rx => cancelled(),
-            permit = sem.acquire_owned() => match permit {
+            permit = manager.semaphore.acquire() => match permit {
                 Ok(_permit) => {
-                    run_download(&app, &worker_id, &binary_path, engine_cmd, &mut cancel_rx).await
+                    manager.publish(&app, &worker_id, TaskStatus::Running, "Motor başlatılıyor...");
+                    run_download(&binary_path, engine_cmd, &mut cancel_rx, |line| {
+                        manager.publish(&app, &worker_id, TaskStatus::Running, line);
+                    }).await
                 }
-                Err(e) => ("error", format!("İndirme kuyruğu kapalı: {e}")),
+                Err(e) => (TaskStatus::Error, format!("İndirme kuyruğu kapalı: {e}")),
             },
         };
-        tokens.lock().await.remove(&id);
-        emit_progress(&app, &worker_id, result.0, &result.1);
+        manager.publish(&app, &worker_id, status, &line);
     });
 
     Ok(task_id)
 }
 
-fn cancelled() -> (&'static str, String) {
-    ("cancelled", "Kullanıcı tarafından iptal edildi.".into())
+fn cancelled() -> (TaskStatus, String) {
+    (
+        TaskStatus::Cancelled,
+        "Kullanıcı tarafından iptal edildi.".into(),
+    )
+}
+
+struct RunningDownload {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<WindowsJob>,
+}
+
+impl RunningDownload {
+    async fn spawn(mut cmd: Command) -> io::Result<Self> {
+        #[cfg(windows)]
+        let job = {
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+            WindowsJob::new()?
+        };
+        let child = cmd.spawn()?;
+        #[cfg(windows)]
+        let child = {
+            let mut child = child;
+            if let Err(error) = job.attach_and_resume(&child) {
+                let _ = child.kill().await;
+                return Err(error);
+            }
+            child
+        };
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            job: Some(job),
+        })
+    }
+
+    async fn terminate(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            let terminated = job.terminate();
+            drop(job); // Closing the handle also terminates any remaining job members.
+            if terminated.is_ok() && self.child.wait().await.is_ok() {
+                return Ok(());
+            }
+        }
+        self.child.kill().await
+    }
 }
 
 async fn run_download(
-    app: &AppHandle,
-    task_id: &str,
     binary_path: &Path,
     engine: EngineCommand,
     cancel_rx: &mut oneshot::Receiver<()>,
-) -> (&'static str, String) {
+    mut on_line: impl FnMut(&str),
+) -> (TaskStatus, String) {
     let mut cmd = Command::new(binary_path);
     cmd.args(engine.args)
         .env("PYTHONIOENCODING", "utf-8")
@@ -110,21 +280,18 @@ async fn run_download(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
-
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
+    let mut process = match RunningDownload::spawn(cmd).await {
+        Ok(process) => process,
         Err(e) => {
             return (
-                "error",
+                TaskStatus::Error,
                 format!("Motor başlatılamadı ({}): {e}", engine.binary),
             )
         }
     };
 
-    let mut stdout = BufReader::new(child.stdout.take().expect("stdout piped"));
-    let mut stderr = BufReader::new(child.stderr.take().expect("stderr piped"));
+    let mut stdout = BufReader::new(process.child.stdout.take().expect("stdout piped"));
+    let mut stderr = BufReader::new(process.child.stderr.take().expect("stderr piped"));
 
     let drain_and_wait = async {
         let mut stdout_open = true;
@@ -150,7 +317,7 @@ async fn run_download(
             let decoded = String::from_utf8_lossy(bytes);
             let line = decoded.trim();
             if !line.is_empty() {
-                emit_progress(app, task_id, "running", line);
+                on_line(line);
                 if is_stderr {
                     last_stderr = line.into();
                 }
@@ -158,7 +325,8 @@ async fn run_download(
             bytes.clear();
         }
 
-        child
+        process
+            .child
             .wait()
             .await
             .map(|status| (status, last_stderr))
@@ -167,23 +335,23 @@ async fn run_download(
 
     tokio::select! {
         biased;
-        _ = cancel_rx => match child.kill().await {
+        _ = cancel_rx => match process.terminate().await {
             Ok(()) => cancelled(),
-            Err(e) => ("error", format!("Süreç sonlandırılamadı: {e}")),
+            Err(e) => (TaskStatus::Error, format!("Süreç sonlandırılamadı: {e}")),
         },
         result = drain_and_wait => match result {
-            Ok((status, _)) if status.success() => ("done", "İndirme tamamlandı.".into()),
+            Ok((status, _)) if status.success() => (TaskStatus::Done, "İndirme tamamlandı.".into()),
             Ok((status, last_stderr)) => {
                 let message = if last_stderr.is_empty() {
                     format!("Motor başarısız oldu ({status}).")
                 } else {
                     last_stderr
                 };
-                ("error", message)
+                (TaskStatus::Error, message)
             }
             Err(message) => {
-                let _ = child.kill().await;
-                ("error", message)
+                let _ = process.terminate().await;
+                (TaskStatus::Error, message)
             }
         },
     }
@@ -194,15 +362,245 @@ pub async fn cancel_download(
     state: State<'_, DownloadManager>,
     task_id: String,
 ) -> Result<(), String> {
-    let id = Uuid::parse_str(&task_id).map_err(|_| "Geçersiz indirme kimliği.".to_string())?;
+    let id = Uuid::parse_str(&task_id)
+        .map_err(|_| "Geçersiz indirme kimliği.".to_string())?
+        .to_string();
     if let Some(tx) = state
-        .cancel_tokens
+        .queue
         .lock()
-        .await
-        .get_mut(&id)
-        .and_then(Option::take)
+        .expect("download queue lock poisoned")
+        .iter_mut()
+        .find(|entry| entry.item.task_id == id)
+        .and_then(|entry| entry.cancel.take())
     {
         let _ = tx.send(());
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn open_download_folder(path: String) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("Dosya veya klasör yolu boş.".into());
+    }
+    let path = std::path::absolute(path).map_err(|e| format!("Geçersiz yol: {e}"))?;
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("Dosya veya klasöre erişilemedi: {e}"))?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err("Yol bir dosya veya klasör olmalı.".into());
+    }
+
+    folder_opener(&path, metadata.is_file())?
+        .spawn()
+        .map_err(|e| format!("Klasör açılamadı: {e}"))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn folder_opener(path: &Path, is_file: bool) -> Result<Command, String> {
+    let explorer =
+        std::env::var_os("WINDIR").ok_or_else(|| "Windows dizini bulunamadı.".to_string())?;
+    let mut command = Command::new(PathBuf::from(explorer).join("explorer.exe"));
+    let path = dunce::simplified(path);
+    if is_file {
+        // Explorer requires the selected path immediately after the comma.
+        if path.to_string_lossy().contains('"') {
+            return Err("Dosya yolu çift tırnak içeremez.".into());
+        }
+        let mut selection = std::ffi::OsString::from("/select,\"");
+        selection.push(path);
+        selection.push("\"");
+        command.raw_arg(selection);
+    } else {
+        command.arg(path);
+    }
+    Ok(command)
+}
+
+#[cfg(target_os = "macos")]
+fn folder_opener(path: &Path, is_file: bool) -> Result<Command, String> {
+    let mut command = Command::new("open");
+    if is_file {
+        command.arg("-R");
+    }
+    command.arg(path);
+    Ok(command)
+}
+
+#[cfg(target_os = "linux")]
+fn folder_opener(path: &Path, is_file: bool) -> Result<Command, String> {
+    let mut command = Command::new("xdg-open");
+    command.arg(if is_file {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    });
+    Ok(command)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn folder_opener(_path: &Path, _is_file: bool) -> Result<Command, String> {
+    Err("Bu platformda klasör açma desteklenmiyor.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(task_id: &str, status: TaskStatus) -> QueueItem {
+        QueueItem {
+            task_id: task_id.into(),
+            url: "https://example.com/video".into(),
+            platform_label: "Genel",
+            quality: QualityMode::SourceMax,
+            status,
+            percent: 0,
+            last_line: String::new(),
+            target_dir: PathBuf::from("Other"),
+        }
+    }
+
+    #[test]
+    fn progress_snapshot_keeps_percent_until_the_next_update() {
+        let mut task = item("one", TaskStatus::Queued);
+        task.update(TaskStatus::Running, "[download] 37.5% of 20MiB");
+        task.update(TaskStatus::Running, "[Merger] Combining formats");
+        let progress = task.progress();
+        assert_eq!(progress.status, TaskStatus::Running);
+        assert_eq!(progress.percent, 38);
+        assert_eq!(progress.line, "[Merger] Combining formats");
+
+        task.update(TaskStatus::Done, "İndirme tamamlandı.");
+        let snapshot = serde_json::to_value(task).unwrap();
+        assert_eq!(snapshot["status"], "done");
+        assert_eq!(snapshot["percent"], 100);
+        assert_eq!(snapshot["target_dir"], "Other");
+        assert_eq!(snapshot["quality"], "source_max");
+    }
+
+    #[test]
+    fn clearing_finished_preserves_queued_and_running_tasks() {
+        let manager = DownloadManager::new(1);
+        manager.queue.lock().unwrap().extend(
+            [
+                TaskStatus::Queued,
+                TaskStatus::Done,
+                TaskStatus::Running,
+                TaskStatus::Cancelled,
+                TaskStatus::Error,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, status)| QueueEntry {
+                item: item(&index.to_string(), status),
+                cancel: Some(oneshot::channel().0),
+            }),
+        );
+
+        assert!(manager.remove_finished());
+        assert!(!manager.remove_finished());
+        let queue = manager.queue.lock().unwrap();
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].item.status, TaskStatus::Queued);
+        assert_eq!(queue[1].item.status, TaskStatus::Running);
+        assert!(queue.iter().all(|entry| entry.cancel.is_some()));
+    }
+
+    #[tokio::test]
+    async fn opening_a_missing_path_returns_an_error() {
+        let path = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        assert!(open_download_folder(path.to_string_lossy().into_owned())
+            .await
+            .is_err());
+    }
+
+    #[cfg(windows)]
+    mod windows {
+        use super::*;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::time::Duration;
+        use tokio::time::timeout;
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+
+        const FIXTURE_ARGS: [&str; 4] = [
+            "--exact",
+            "runner::tests::windows::process_fixture",
+            "--ignored",
+            "--nocapture",
+        ];
+        const FIXTURE_MODE: &str = "SAVEDOCK_TEST_PROCESS_FIXTURE";
+
+        #[test]
+        #[ignore = "spawned by the process tree test"]
+        fn process_fixture() {
+            let mode = std::env::var(FIXTURE_MODE).expect("fixture mode");
+            if mode == "helper" {
+                std::thread::sleep(Duration::from_secs(20));
+                return;
+            }
+
+            let mut helper = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(FIXTURE_ARGS)
+                .env(FIXTURE_MODE, "helper")
+                .spawn()
+                .unwrap();
+            println!("helper-pid={}", helper.id());
+            if mode == "exit-parent" {
+                std::process::exit(0);
+            }
+            helper.wait().unwrap();
+        }
+
+        #[tokio::test]
+        async fn cancellation_terminates_helper_even_when_the_parent_has_exited() {
+            for mode in ["wait-parent", "exit-parent"] {
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args(FIXTURE_ARGS)
+                    .env(FIXTURE_MODE, mode)
+                    .stdout(Stdio::piped())
+                    .kill_on_drop(true);
+                let mut process = RunningDownload::spawn(cmd).await.unwrap();
+                let mut stdout = BufReader::new(process.child.stdout.take().unwrap()).lines();
+                let helper_pid = timeout(Duration::from_secs(5), async {
+                    while let Some(line) = stdout.next_line().await.unwrap() {
+                        if let Some(pid) = line.strip_prefix("helper-pid=") {
+                            return pid.parse::<u32>().unwrap();
+                        }
+                    }
+                    panic!("fixture exited before reporting its helper");
+                })
+                .await
+                .unwrap();
+
+                // SAFETY: a non-null process handle is valid and owned by this test.
+                let helper = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, helper_pid) };
+                assert!(!helper.is_null());
+                let helper = unsafe { OwnedHandle::from_raw_handle(helper) };
+                if mode == "exit-parent" {
+                    let status = timeout(Duration::from_secs(5), process.child.wait())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(status.success());
+                }
+                // SAFETY: the handle has synchronize access for both wait calls.
+                assert_eq!(
+                    unsafe { WaitForSingleObject(helper.as_raw_handle(), 0) },
+                    WAIT_TIMEOUT
+                );
+                timeout(Duration::from_secs(5), process.terminate())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    unsafe { WaitForSingleObject(helper.as_raw_handle(), 5000) },
+                    WAIT_OBJECT_0
+                );
+            }
+        }
+    }
 }

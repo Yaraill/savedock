@@ -23,3 +23,10 @@ reqwest = { version = "0.12", features = ["stream", "rustls-tls"], default-featu
 futures-util = "0.3"
 clipboard-master = "4"
 arboard = "3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["time"] }
+
+[target.'cfg(windows)'.dependencies]
+dunce = "1"
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }

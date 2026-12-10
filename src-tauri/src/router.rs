@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -12,6 +12,17 @@ pub enum Platform {
     InstagramMedia,
     TwitterX,
     Generic,
+}
+
+impl Platform {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::YouTube => "YouTube",
+            Self::InstagramReel | Self::InstagramMedia => "Instagram",
+            Self::TwitterX => "X (Twitter)",
+            Self::Generic => "Genel",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +46,8 @@ pub struct DownloadRequest {
 pub struct EngineCommand {
     pub binary: &'static str,
     pub args: Vec<OsString>,
+    pub platform: Platform,
+    pub target_dir: PathBuf,
 }
 
 fn matches_domain(host: &str, domain: &str) -> bool {
@@ -87,13 +100,14 @@ pub fn build_command(
     if output_dir.is_empty() {
         return Err("Kayıt klasörü boş bırakılamaz.".into());
     }
-    let target_dir = Path::new(output_dir).join(folder_name).into_os_string();
+    let target_dir = std::path::absolute(Path::new(output_dir).join(folder_name))
+        .map_err(|e| format!("Kayıt klasörü çözümlenemedi: {e}"))?;
 
     let use_gallery_dl = matches!(platform, Platform::InstagramMedia | Platform::TwitterX)
         && !matches!(req.quality, QualityMode::AudioOnly);
 
     if use_gallery_dl {
-        let mut args = vec!["-d".into(), target_dir];
+        let mut args = vec!["-d".into(), target_dir.as_os_str().into()];
         if let Some(browser) = &req.browser_cookies {
             args.extend(["--cookies-from-browser".into(), browser.into()]);
         }
@@ -101,13 +115,15 @@ pub fn build_command(
         return Ok(EngineCommand {
             binary: "gallery-dl",
             args,
+            platform,
+            target_dir,
         });
     }
 
     let mut args = vec![
         "--newline".into(),
         "-P".into(),
-        target_dir,
+        target_dir.as_os_str().into(),
         "-o".into(),
         "%(uploader)s - %(title).80s [%(id)s].%(ext)s".into(),
     ];
@@ -164,5 +180,7 @@ pub fn build_command(
     Ok(EngineCommand {
         binary: "yt-dlp",
         args,
+        platform,
+        target_dir,
     })
 }
