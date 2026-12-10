@@ -1,6 +1,7 @@
 mod clipboard;
 mod router;
 mod runner;
+mod settings;
 mod tray;
 mod updater;
 
@@ -12,7 +13,8 @@ use runner::{
     cancel_download, clear_finished_tasks, enqueue_download, get_queue, open_download_folder,
     retry_download, DownloadManager,
 };
-use tauri::RunEvent;
+use settings::{load_settings, save_settings, SettingsState};
+use tauri::{Manager, RunEvent};
 use updater::{check_engines, update_core_engines};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -21,9 +23,13 @@ pub fn run() {
     let cb_listener_state = cb_state.clone();
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(DownloadManager::new(3))
         .manage(cb_state)
         .setup(move |app| {
+            let settings = SettingsState::load(app.handle())?;
+            cb_listener_state.set_enabled(settings.snapshot().clipboard_on);
+            app.manage(settings);
             tray::setup_tray(app.handle())?;
             spawn_clipboard_listener(app.handle().clone(), cb_listener_state);
             Ok(())
@@ -40,6 +46,8 @@ pub fn run() {
             get_clipboard_watcher,
             set_clipboard_watcher,
             take_pending_clipboard_url,
+            load_settings,
+            save_settings,
         ])
         .build(tauri::generate_context!())
         .expect("SaveDock başlatılamadı");

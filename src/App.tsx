@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { downloadDir, join } from "@tauri-apps/api/path";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   ClipboardCheck,
   Download,
@@ -12,14 +12,31 @@ import {
   X,
 } from "lucide-react";
 import type {
+  AppSettings,
   ClipboardLinkEvent,
   DownloadRequest,
   EngineInfo,
   EngineProgress,
-  QualityMode,
   QueueItem,
+  RetryOptions,
   TaskStatus,
 } from "./types";
+
+const defaultSettings: AppSettings = {
+  quality: "source_max",
+  outputDir: "",
+  browserCookies: "",
+  cookiesFile: "",
+  clipboardOn: false,
+};
+
+function downloadOptions(settings: AppSettings): RetryOptions {
+  return {
+    output_dir: settings.outputDir.trim(),
+    browser_cookies: settings.browserCookies || null,
+    cookies_file: settings.cookiesFile.trim() || null,
+  };
+}
 
 function detectPlatformLabel(raw: string): string {
   if (!raw.trim()) return "Link bekleniyor";
@@ -43,17 +60,13 @@ function isFinished(status: TaskStatus): boolean {
 
 export default function App() {
   const [url, setUrl] = useState("");
-  const [quality, setQuality] = useState<QualityMode>("source_max");
-  const [outputDir, setOutputDir] = useState("");
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const settingsDraft = useRef<AppSettings | null>(null);
+  const { quality, outputDir, browserCookies, cookiesFile, clipboardOn } = settings ?? defaultSettings;
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [browserCookies, setBrowserCookies] = useState<string>("");
-  const [cookiesFile, setCookiesFile] = useState("");
   const [clipStart, setClipStart] = useState("");
   const [clipEnd, setClipEnd] = useState("");
 
-  const [clipboardOn, setClipboardOn] = useState(false);
-  const [clipboardBusy, setClipboardBusy] = useState(false);
-  const [clipboardReady, setClipboardReady] = useState(false);
   const [listenersReady, setListenersReady] = useState(false);
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [queueReady, setQueueReady] = useState(false);
@@ -120,18 +133,11 @@ export default function App() {
     );
     void clipboardListener.then(loadPendingClipboardUrl).catch(reportError);
 
-    void downloadDir()
-      .then((dir) => join(dir, "SaveDock"))
-      .then((path) => {
-        if (active) setOutputDir((current) => current || path);
-      })
-      .catch(reportError);
-
-    void invoke<boolean>("get_clipboard_watcher")
-      .then((enabled) => {
+    void invoke<AppSettings>("load_settings")
+      .then((saved) => {
         if (!active) return;
-        setClipboardOn(enabled);
-        setClipboardReady(true);
+        settingsDraft.current = saved;
+        setSettings(saved);
       })
       .catch(reportError);
 
@@ -164,17 +170,36 @@ export default function App() {
     };
   }, []);
 
-  const toggleClipboard = async () => {
-    const next = !clipboardOn;
-    setClipboardBusy(true);
-    setErrorMsg(null);
+  const updateSettings = (change: Partial<AppSettings>) => {
+    if (!settingsDraft.current) return;
+    const next = { ...settingsDraft.current, ...change };
+    settingsDraft.current = next;
+    setSettings(next);
+    void invoke("save_settings", { settings: next }).catch(async (err) => {
+      if (settingsDraft.current !== next) return;
+      setErrorMsg(String(err));
+      try {
+        const saved = await invoke<AppSettings>("load_settings");
+        if (settingsDraft.current === next) {
+          settingsDraft.current = saved;
+          setSettings(saved);
+        }
+      } catch (reloadError) {
+        if (settingsDraft.current === next) setErrorMsg(String(reloadError));
+      }
+    });
+  };
+
+  const browse = async (field: "cookiesFile" | "outputDir") => {
     try {
-      await invoke("set_clipboard_watcher", { enabled: next });
-      setClipboardOn(next);
+      const path = await openDialog(
+        field === "cookiesFile"
+          ? { title: "Çerez dosyasını seçin", multiple: false, filters: [{ name: "Metin dosyası", extensions: ["txt"] }] }
+          : { title: "Kayıt klasörünü seçin", multiple: false, directory: true, defaultPath: outputDir || undefined }
+      );
+      if (path !== null) updateSettings({ [field]: path });
     } catch (err) {
       setErrorMsg(String(err));
-    } finally {
-      setClipboardBusy(false);
     }
   };
 
@@ -196,15 +221,14 @@ export default function App() {
 
   const handleEnqueue = async () => {
     const trimmed = url.trim();
-    if (!listenersReady || !trimmed || !outputDir.trim()) return;
+    const current = settingsDraft.current;
+    if (!listenersReady || !current || !trimmed || !current.outputDir.trim()) return;
     setErrorMsg(null);
 
     const req: DownloadRequest = {
       url: trimmed,
-      quality,
-      output_dir: outputDir.trim(),
-      browser_cookies: browserCookies || null,
-      cookies_file: cookiesFile.trim() || null,
+      quality: current.quality,
+      ...downloadOptions(current),
       clip_start: clipStart.trim() || null,
       clip_end: clipEnd.trim() || null,
     };
@@ -212,6 +236,17 @@ export default function App() {
     try {
       await invoke("enqueue_download", { req });
       setUrl((current) => current === url ? "" : current);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleRetry = async (taskId: string) => {
+    const current = settingsDraft.current;
+    if (!current || !listenersReady) return;
+    setErrorMsg(null);
+    try {
+      await invoke("retry_download", { taskId, options: downloadOptions(current) });
     } catch (err) {
       setErrorMsg(String(err));
     }
@@ -237,8 +272,8 @@ export default function App() {
 
         <div className="flex items-center gap-2">
           <button
-            onClick={toggleClipboard}
-            disabled={!listenersReady || !clipboardReady || clipboardBusy}
+            onClick={() => updateSettings({ clipboardOn: !settingsDraft.current?.clipboardOn })}
+            disabled={!listenersReady || !settings}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
               clipboardOn
                 ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
@@ -299,7 +334,7 @@ export default function App() {
 
           <button
             onClick={handleEnqueue}
-            disabled={!listenersReady}
+            disabled={!listenersReady || !settings}
             className="flex items-center gap-2 px-5 py-2.5 rounded-lg bg-zinc-100 text-zinc-950 font-medium text-sm hover:bg-white transition"
           >
             <Download className="w-4 h-4" />
@@ -318,7 +353,8 @@ export default function App() {
             ).map(([val, label]) => (
               <button
                 key={val}
-                onClick={() => setQuality(val)}
+                onClick={() => updateSettings({ quality: val })}
+                disabled={!settings}
                 className={`px-3 py-1 rounded-md text-xs font-medium transition ${
                   quality === val
                     ? "bg-zinc-800 text-white"
@@ -365,7 +401,8 @@ export default function App() {
               <label className="text-zinc-400">Tarayıcı Çerezi (Story için)</label>
               <select
                 value={browserCookies}
-                onChange={(e) => setBrowserCookies(e.target.value)}
+                onChange={(e) => updateSettings({ browserCookies: e.target.value })}
+                disabled={!settings}
                 className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5"
               >
                 <option value="">Yok (Girişsiz)</option>
@@ -377,24 +414,47 @@ export default function App() {
               <label className="mt-1 text-zinc-400" htmlFor="cookies-file">
                 cookies.txt dosya yolu
               </label>
-              <input
-                id="cookies-file"
-                value={cookiesFile}
-                onChange={(e) => setCookiesFile(e.target.value)}
-                className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5"
-              />
+              <div className="flex gap-1.5">
+                <input
+                  id="cookies-file"
+                  value={cookiesFile}
+                  onChange={(e) => updateSettings({ cookiesFile: e.target.value })}
+                  disabled={!settings}
+                  className="min-w-0 flex-1 bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5"
+                />
+                <button
+                  onClick={() => void browse("cookiesFile")}
+                  disabled={!settings}
+                  aria-label="Çerez dosyasına gözat"
+                  className="shrink-0 rounded border border-zinc-800 px-2 hover:bg-zinc-800"
+                >
+                  Gözat
+                </button>
+              </div>
               <p className="text-[11px] text-zinc-400">
                 Chrome/Brave/Edge’de şifreleme engeli olursa Firefox veya cookies.txt kullanın.
               </p>
             </div>
 
             <div className="flex flex-col gap-1">
-              <label className="text-zinc-400">Kayıt Klasörü</label>
-              <input
-                value={outputDir}
-                onChange={(e) => setOutputDir(e.target.value)}
-                className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5"
-              />
+              <label className="text-zinc-400" htmlFor="output-dir">Kayıt Klasörü</label>
+              <div className="flex gap-1.5">
+                <input
+                  id="output-dir"
+                  value={outputDir}
+                  onChange={(e) => updateSettings({ outputDir: e.target.value })}
+                  disabled={!settings}
+                  className="min-w-0 flex-1 bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5"
+                />
+                <button
+                  onClick={() => void browse("outputDir")}
+                  disabled={!settings}
+                  aria-label="Kayıt klasörüne gözat"
+                  className="shrink-0 rounded border border-zinc-800 px-2 hover:bg-zinc-800"
+                >
+                  Gözat
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -451,11 +511,8 @@ export default function App() {
                 )}
                 {item.status === "error" && (
                   <button
-                    onClick={() =>
-                      void invoke("retry_download", { taskId: item.task_id }).catch((err) =>
-                        setErrorMsg(String(err))
-                      )
-                    }
+                    onClick={() => void handleRetry(item.task_id)}
+                    disabled={!settings || !listenersReady}
                     className="shrink-0 rounded-md border border-red-500/40 px-2 py-1 text-xs font-medium text-red-300 hover:bg-red-500/15"
                   >
                     Tekrar Dene

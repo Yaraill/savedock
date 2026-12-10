@@ -25,9 +25,10 @@ impl Platform {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QualityMode {
+    #[default]
     SourceMax,
     CompatibleMp4,
     AudioOnly,
@@ -44,7 +45,6 @@ pub struct DownloadRequest {
     pub clip_end: Option<String>,
 }
 
-#[derive(Clone)]
 pub struct EngineCommand {
     pub binary: &'static str,
     pub args: Vec<OsString>,
@@ -52,15 +52,10 @@ pub struct EngineCommand {
     pub target_dir: PathBuf,
 }
 
-fn add_cookie_args(args: &mut Vec<OsString>, req: &DownloadRequest) {
-    let cookie_file = req
-        .cookies_file
-        .as_deref()
-        .map(str::trim)
-        .filter(|path| !path.is_empty());
+fn add_cookie_args(args: &mut Vec<OsString>, cookie_file: Option<&str>, browser: Option<&str>) {
     if let Some(path) = cookie_file {
         args.extend(["--cookies".into(), path.into()]);
-    } else if let Some(browser) = &req.browser_cookies {
+    } else if let Some(browser) = browser {
         args.extend(["--cookies-from-browser".into(), browser.into()]);
     }
 }
@@ -104,6 +99,15 @@ pub fn build_command(
 ) -> Result<EngineCommand, String> {
     let (parsed, platform) = classify_url(&req.url)?;
     let url_arg = OsString::from(parsed.as_str());
+    let cookie_file = req
+        .cookies_file
+        .as_deref()
+        .map(|path| path.trim_matches(|c: char| c.is_whitespace() || c == '"'))
+        .filter(|path| !path.is_empty());
+    if cookie_file.is_some_and(|path| !Path::new(path).is_file()) {
+        return Err("Belirtilen cookies.txt dosyası bulunamadı.".into());
+    }
+    let browser = req.browser_cookies.as_deref();
 
     let folder_name = match platform {
         Platform::YouTube => "YouTube",
@@ -123,7 +127,7 @@ pub fn build_command(
 
     if use_gallery_dl {
         let mut args = vec!["-d".into(), target_dir.as_os_str().into()];
-        add_cookie_args(&mut args, req);
+        add_cookie_args(&mut args, cookie_file, browser);
         args.extend(["--".into(), url_arg]);
         return Ok(EngineCommand {
             binary: "gallery-dl",
@@ -184,7 +188,7 @@ pub fn build_command(
         }
     }
 
-    add_cookie_args(&mut args, req);
+    add_cookie_args(&mut args, cookie_file, browser);
 
     args.extend(["--".into(), url_arg]);
 
@@ -202,7 +206,9 @@ mod tests {
 
     #[test]
     fn cookie_file_takes_priority_for_both_download_engines() {
-        let path = r"C:\Çerez Dosyaları\cookies.txt";
+        let path =
+            std::env::temp_dir().join(format!("SaveDock çerez {}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "# Netscape HTTP Cookie File\n").unwrap();
         for (url, engine) in [
             ("https://www.instagram.com/reel/test/", "yt-dlp"),
             ("https://www.instagram.com/p/test/", "gallery-dl"),
@@ -212,7 +218,7 @@ mod tests {
                 quality: QualityMode::SourceMax,
                 output_dir: "downloads".into(),
                 browser_cookies: Some("firefox".into()),
-                cookies_file: Some(path.into()),
+                cookies_file: Some(format!("  \"{}\"  ", path.display())),
                 clip_start: None,
                 clip_end: None,
             };
@@ -221,7 +227,7 @@ mod tests {
             assert!(command
                 .args
                 .windows(2)
-                .any(|pair| pair[0] == "--cookies" && pair[1] == path));
+                .any(|pair| pair[0] == "--cookies" && pair[1] == path.as_os_str()));
             assert!(!command
                 .args
                 .iter()
@@ -235,5 +241,6 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair[0] == "--cookies-from-browser" && pair[1] == "firefox"));
         }
+        std::fs::remove_file(path).unwrap();
     }
 }

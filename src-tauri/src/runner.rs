@@ -4,7 +4,7 @@ mod windows_job;
 use crate::router::{build_command, DownloadRequest, EngineCommand, Platform, QualityMode};
 use crate::tray::emit_to_main;
 use crate::updater::resolve_binary;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -58,28 +58,55 @@ impl DownloadManager {
     fn retry(
         &self,
         task_id: &str,
+        options: RetryOptions,
+        local_ffmpeg: Option<&Path>,
         cancel: oneshot::Sender<()>,
     ) -> Result<(EngineCommand, ProgressPayload), String> {
+        let mut request = {
+            let mut queue = self.queue.lock().expect("download queue lock poisoned");
+            failed_task(&mut queue, task_id)?.request.clone()
+        };
+        request.output_dir = options.output_dir;
+        request.browser_cookies = options.browser_cookies;
+        request.cookies_file = options.cookies_file;
+        let engine = build_command(&request, local_ffmpeg)?;
+
         let mut queue = self.queue.lock().expect("download queue lock poisoned");
-        let entry = queue
-            .iter_mut()
-            .find(|entry| entry.item.task_id == task_id)
-            .ok_or_else(|| "İndirme kaydı bulunamadı.".to_string())?;
-        if entry.item.status != TaskStatus::Error {
-            return Err("Yalnızca hata veren indirmeler tekrar denenebilir.".into());
-        }
+        let entry = failed_task(&mut queue, task_id)?;
         entry
             .item
             .update(TaskStatus::Queued, "Yeniden kuyruğa eklendi...");
+        entry.item.target_dir = engine.target_dir.clone();
         entry.cancel = Some(cancel);
-        Ok((entry.engine.clone(), entry.item.progress()))
+        Ok((engine, entry.item.progress()))
     }
+}
+
+fn failed_task<'a>(
+    queue: &'a mut [QueueEntry],
+    task_id: &str,
+) -> Result<&'a mut QueueEntry, String> {
+    let entry = queue
+        .iter_mut()
+        .find(|entry| entry.item.task_id == task_id)
+        .ok_or_else(|| "İndirme kaydı bulunamadı.".to_string())?;
+    if entry.item.status != TaskStatus::Error {
+        return Err("Yalnızca hata veren indirmeler tekrar denenebilir.".into());
+    }
+    Ok(entry)
 }
 
 struct QueueEntry {
     item: QueueItem,
-    engine: EngineCommand,
+    request: DownloadRequest,
     cancel: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Deserialize)]
+pub struct RetryOptions {
+    output_dir: String,
+    browser_cookies: Option<String>,
+    cookies_file: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -207,7 +234,7 @@ pub async fn enqueue_download(
                 last_line: "Kuyruğa eklendi...".into(),
                 target_dir: engine_cmd.target_dir.clone(),
             },
-            engine: engine_cmd.clone(),
+            request: req,
             cancel: Some(cancel_tx),
         };
         let progress = entry.item.progress();
@@ -223,9 +250,12 @@ pub async fn retry_download(
     app: AppHandle,
     state: State<'_, DownloadManager>,
     task_id: String,
+    options: RetryOptions,
 ) -> Result<(), String> {
+    let ffmpeg_path = resolve_binary(&app, "ffmpeg");
+    let local_ffmpeg = ffmpeg_path.is_absolute().then_some(ffmpeg_path.as_path());
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    let (engine, progress) = state.retry(&task_id, cancel_tx)?;
+    let (engine, progress) = state.retry(&task_id, options, local_ffmpeg, cancel_tx)?;
     spawn_download(app, state.inner().clone(), engine, progress, cancel_rx);
     Ok(())
 }
@@ -526,22 +556,15 @@ fn folder_opener(_path: &Path, _is_file: bool) -> Result<Command, String> {
 mod tests {
     use super::*;
 
-    fn engine() -> EngineCommand {
-        EngineCommand {
-            binary: "yt-dlp",
-            platform: Platform::InstagramReel,
-            target_dir: PathBuf::from("Instagram"),
-            args: [
-                "--download-sections",
-                "*00:01-00:05",
-                "--cookies",
-                r"C:\Çerez Dosyaları\cookies.txt",
-                "--",
-                "https://www.instagram.com/reel/test/",
-            ]
-            .into_iter()
-            .map(Into::into)
-            .collect(),
+    fn request() -> DownloadRequest {
+        DownloadRequest {
+            url: "https://www.instagram.com/reel/test/".into(),
+            quality: QualityMode::CompatibleMp4,
+            output_dir: "old downloads".into(),
+            browser_cookies: Some("chrome".into()),
+            cookies_file: None,
+            clip_start: Some("00:01".into()),
+            clip_end: Some("00:05".into()),
         }
     }
 
@@ -591,7 +614,7 @@ mod tests {
             .enumerate()
             .map(|(index, status)| QueueEntry {
                 item: item(&index.to_string(), status),
-                engine: engine(),
+                request: request(),
                 cancel: Some(oneshot::channel().0),
             }),
         );
@@ -606,26 +629,60 @@ mod tests {
     }
 
     #[test]
-    fn retry_requeues_the_same_task_with_the_original_engine_arguments() {
+    fn retry_keeps_the_original_media_and_validates_the_current_preferences() {
         let manager = DownloadManager::new(1);
-        let original_engine = engine();
+        let request = request();
         let mut failed = item("one", TaskStatus::Error);
         failed.percent = 38;
+        failed.url.clone_from(&request.url);
+        failed.quality = request.quality;
         manager.queue.lock().unwrap().push(QueueEntry {
             item: failed,
-            engine: original_engine.clone(),
+            request,
             cancel: None,
         });
 
+        let preferences = || RetryOptions {
+            output_dir: "new downloads".into(),
+            browser_cookies: Some("firefox".into()),
+            cookies_file: None,
+        };
+        let mut invalid = preferences();
+        invalid.cookies_file = Some(
+            std::env::temp_dir()
+                .join(Uuid::new_v4().to_string())
+                .display()
+                .to_string(),
+        );
+        let error = manager
+            .retry("one", invalid, None, oneshot::channel().0)
+            .err()
+            .unwrap();
+        assert_eq!(error, "Belirtilen cookies.txt dosyası bulunamadı.");
+
         let (cancel, _cancel_rx) = oneshot::channel();
-        let (retry_engine, progress) = manager.retry("one", cancel).unwrap();
-        assert_eq!(retry_engine.binary, original_engine.binary);
-        assert_eq!(retry_engine.args, original_engine.args);
-        assert_eq!(retry_engine.target_dir, original_engine.target_dir);
+        let (retry_engine, progress) = manager.retry("one", preferences(), None, cancel).unwrap();
+        let target_dir =
+            std::path::absolute(PathBuf::from("new downloads").join("Instagram")).unwrap();
+        let has_args = |name: &str, value: &str| {
+            retry_engine
+                .args
+                .windows(2)
+                .any(|pair| pair[0] == name && pair[1] == value)
+        };
+        assert_eq!(retry_engine.binary, "yt-dlp");
+        assert_eq!(retry_engine.target_dir, target_dir);
+        assert!(has_args("--", "https://www.instagram.com/reel/test/"));
+        assert!(has_args("--merge-output-format", "mp4"));
+        assert!(has_args("--download-sections", "*00:01-00:05"));
+        assert!(has_args("--cookies-from-browser", "firefox"));
         assert_eq!(progress.task_id, "one");
         assert_eq!(progress.status, TaskStatus::Queued);
         assert_eq!(progress.percent, 0);
-        assert!(manager.retry("one", oneshot::channel().0).is_err());
+        assert_eq!(manager.queue.lock().unwrap()[0].item.target_dir, target_dir);
+        assert!(manager
+            .retry("one", preferences(), None, oneshot::channel().0)
+            .is_err());
     }
 
     #[test]

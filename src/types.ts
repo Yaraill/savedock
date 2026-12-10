@@ -7,6 +7,14 @@ export type Platform =
 
 export type QualityMode = "source_max" | "compatible_mp4" | "audio_only";
 
+export interface AppSettings {
+  quality: QualityMode;
+  outputDir: string;
+  browserCookies: string;
+  cookiesFile: string;
+  clipboardOn: boolean;
+}
+
 export interface DownloadRequest {
   url: string;
   quality: QualityMode;
@@ -16,6 +24,8 @@ export interface DownloadRequest {
   clip_start: string | null;
   clip_end: string | null;
 }
+
+export type RetryOptions = Pick<DownloadRequest, "output_dir" | "browser_cookies" | "cookies_file">;
 
 export type TaskStatus = "queued" | "running" | "done" | "cancelled" | "error";
 

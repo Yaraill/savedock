@@ -1,4 +1,5 @@
 use crate::router::{classify_url, Platform};
+use crate::settings::SettingsState;
 use crate::tray;
 use arboard::Clipboard;
 use clipboard_master::{CallbackResult, ClipboardHandler, Master};
@@ -20,6 +21,14 @@ impl ClipboardWatcherState {
             pending_url: Arc::new(Mutex::new(None)),
         }
     }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -36,7 +45,7 @@ struct Handler {
 
 impl ClipboardHandler for Handler {
     fn on_clipboard_change(&mut self) -> CallbackResult {
-        if !self.state.enabled.load(Ordering::Relaxed) {
+        if !self.state.is_enabled() {
             self.last_url = None;
             return CallbackResult::Next;
         }
@@ -108,10 +117,14 @@ pub fn take_pending_clipboard_url(state: State<'_, ClipboardWatcherState>) -> Op
 
 #[tauri::command]
 pub fn get_clipboard_watcher(state: State<'_, ClipboardWatcherState>) -> bool {
-    state.enabled.load(Ordering::Relaxed)
+    state.is_enabled()
 }
 
 #[tauri::command]
-pub fn set_clipboard_watcher(state: State<'_, ClipboardWatcherState>, enabled: bool) {
-    state.enabled.store(enabled, Ordering::Relaxed);
+pub fn set_clipboard_watcher(
+    state: State<'_, ClipboardWatcherState>,
+    settings: State<'_, SettingsState>,
+    enabled: bool,
+) -> Result<(), String> {
+    settings.update(&state, |current| current.clipboard_on = enabled)
 }
