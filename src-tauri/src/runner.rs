@@ -1,6 +1,7 @@
 #[cfg(windows)]
 mod windows_job;
 
+use crate::history::{record_completed, HistoryItem};
 use crate::router::{build_command, DownloadRequest, EngineCommand, Platform, QualityMode};
 use crate::tray::emit_to_main;
 use crate::updater::resolve_binary;
@@ -34,17 +35,29 @@ impl DownloadManager {
     }
 
     fn publish(&self, app: &AppHandle, task_id: &str, status: TaskStatus, line: &str) {
-        let progress = {
+        let (progress, completed) = {
             let mut queue = self.queue.lock().expect("download queue lock poisoned");
             let Some(entry) = queue.iter_mut().find(|entry| entry.item.task_id == task_id) else {
                 return;
             };
+            let completed = (status == TaskStatus::Done && entry.item.status != TaskStatus::Done)
+                .then(|| {
+                    HistoryItem::new(
+                        entry.item.url.clone(),
+                        entry.item.platform_label.into(),
+                        entry.item.quality,
+                        entry.item.target_dir.to_string_lossy().into_owned(),
+                    )
+                });
             entry.item.update(status, line);
             if status.is_finished() {
                 entry.cancel = None;
             }
-            entry.item.progress()
+            (entry.item.progress(), completed)
         };
+        if let Some(item) = completed {
+            record_completed(app, item);
+        }
         emit_to_main(app, "download-progress", progress);
     }
 

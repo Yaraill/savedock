@@ -1,4 +1,5 @@
 mod clipboard;
+mod history;
 mod router;
 mod runner;
 mod settings;
@@ -9,6 +10,7 @@ use clipboard::{
     get_clipboard_watcher, set_clipboard_watcher, spawn_clipboard_listener,
     take_pending_clipboard_url, ClipboardWatcherState,
 };
+use history::{clear_history, get_history, remove_history_item, HistoryStore};
 use runner::{
     cancel_download, clear_finished_tasks, enqueue_download, get_queue, open_download_folder,
     retry_download, DownloadManager,
@@ -30,6 +32,9 @@ pub fn run() {
             let settings = SettingsState::load(app.handle())?;
             cb_listener_state.set_enabled(settings.snapshot().clipboard_on);
             app.manage(settings);
+            app.manage(HistoryStore::new(
+                app.path().app_local_data_dir()?.join("history.json"),
+            ));
             tray::setup_tray(app.handle())?;
             spawn_clipboard_listener(app.handle().clone(), cb_listener_state);
             Ok(())
@@ -48,6 +53,9 @@ pub fn run() {
             take_pending_clipboard_url,
             load_settings,
             save_settings,
+            get_history,
+            remove_history_item,
+            clear_history,
         ])
         .build(tauri::generate_context!())
         .expect("SaveDock başlatılamadı");

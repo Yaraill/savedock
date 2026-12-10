@@ -57,3 +57,12 @@ export interface QueueItem {
   last_line: string;
   target_dir: string;
 }
+
+export interface HistoryItem {
+  id: string;
+  url: string;
+  platform_label: string;
+  quality: QualityMode;
+  target_dir: string;
+  completed_at: number;
+}

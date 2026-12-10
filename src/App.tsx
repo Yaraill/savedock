@@ -17,6 +17,7 @@ import type {
   DownloadRequest,
   EngineInfo,
   EngineProgress,
+  HistoryItem,
   QueueItem,
   RetryOptions,
   TaskStatus,
@@ -61,6 +62,24 @@ function isFinished(status: TaskStatus): boolean {
   return status === "done" || status === "cancelled" || status === "error";
 }
 
+function historyUrlKey(url: URL): string {
+  const platform = detectPlatformLabel(url);
+  const query = new URLSearchParams(url.search);
+  for (const key of [...query.keys()]) {
+    if (
+      key.startsWith("utm_") || key === "fbclid" ||
+      (platform === "Instagram" && (key === "igsh" || key === "igshid")) ||
+      (platform === "YouTube" && key === "si")
+    ) {
+      query.delete(key);
+    }
+  }
+  query.sort();
+  const hostname = url.hostname.replace(/^www\./, "").replace(/\.+$/, "");
+  const port = url.port ? `:${url.port}` : "";
+  return `${url.protocol}//${hostname}${port}${url.pathname.replace(/\/+$/, "")}?${query.toString()}`;
+}
+
 export default function App() {
   const [url, setUrl] = useState("");
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -74,12 +93,19 @@ export default function App() {
   const [listenersReady, setListenersReady] = useState(false);
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [queueReady, setQueueReady] = useState(false);
+  const [listTab, setListTab] = useState<"queue" | "history">("queue");
+  const [history, setHistory] = useState<HistoryItem[] | null>();
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const [updatingEngines, setUpdatingEngines] = useState(false);
   const [engineMsg, setEngineMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const parsedUrl = useMemo(() => parseWebUrl(url), [url]);
+  const historyKeys = useMemo(() => new Set((history ?? []).flatMap((item) => {
+    const itemUrl = parseWebUrl(item.url);
+    return itemUrl ? [historyUrlKey(itemUrl)] : [];
+  })), [history]);
+  const previouslyDownloaded = parsedUrl !== null && historyKeys.has(historyUrlKey(parsedUrl));
   const platformLabel = url.trim() ? detectPlatformLabel(parsedUrl) : "Link bekleniyor";
   const showInstagramHint =
     parsedUrl !== null &&
@@ -95,6 +121,8 @@ export default function App() {
     let queueDirty = false;
     let readingClipboard = false;
     let clipboardDirty = false;
+    let refreshingHistory = false;
+    let historyDirty = false;
     const unlisten: UnlistenFn[] = [];
     const reportError = (err: unknown) => {
       if (active) setErrorMsg(String(err));
@@ -127,6 +155,19 @@ export default function App() {
       if (active) unlisten.push(stop);
       else stop();
     };
+    const refreshHistory = async () => {
+      historyDirty = true;
+      if (!active || refreshingHistory) return;
+      refreshingHistory = true;
+      while (active && historyDirty) {
+        historyDirty = false;
+        const items = await invoke<HistoryItem[]>("get_history").catch(reportError);
+        if (active) setHistory(items ?? null);
+      }
+      refreshingHistory = false;
+    };
+    const historyListener = register("download-history-changed", () => void refreshHistory());
+    void historyListener.then(refreshHistory).catch(reportError);
     const loadPendingClipboardUrl = async () => {
       clipboardDirty = true;
       if (!active || readingClipboard) return;
@@ -155,6 +196,7 @@ export default function App() {
     void Promise.all([
       register("download-progress", scheduleQueueRefresh),
       register("download-queue-cleared", scheduleQueueRefresh),
+      register<string>("download-history-error", reportError),
       clipboardListener,
       register<EngineProgress>("engine-update-progress", ({ message, percent }) => {
         const pct = percent !== null ? ` (${percent}%)` : "";
@@ -230,10 +272,10 @@ export default function App() {
     }
   };
 
-  const handleEnqueue = async () => {
-    const trimmed = url.trim();
+  const enqueueUrl = async (downloadUrl: string) => {
+    const trimmed = downloadUrl.trim();
     const current = settingsDraft.current;
-    if (!listenersReady || !current || !trimmed || !current.outputDir.trim()) return;
+    if (!listenersReady || !current || !trimmed) return false;
     setErrorMsg(null);
 
     const req: DownloadRequest = {
@@ -246,11 +288,23 @@ export default function App() {
 
     try {
       await invoke("enqueue_download", { req });
-      setUrl((current) => current === url ? "" : current);
+      return true;
     } catch (err) {
       setErrorMsg(String(err));
+      return false;
     }
   };
+
+  const handleEnqueue = async () => {
+    if (await enqueueUrl(url)) setUrl((current) => current === url ? "" : current);
+  };
+
+  const handleRedownload = async (downloadUrl: string) => {
+    if (await enqueueUrl(downloadUrl)) setListTab("queue");
+  };
+
+  const openDownloadFolder = (path: string) =>
+    void invoke("open_download_folder", { path }).catch((err) => setErrorMsg(String(err)));
 
   const handleRetry = async (taskId: string) => {
     const current = settingsDraft.current;
@@ -364,6 +418,10 @@ export default function App() {
             İndir
           </button>
         </div>
+
+        {previouslyDownloaded && (
+          <p className="text-xs text-zinc-400">Bu bağlantı daha önce indirildi.</p>
+        )}
 
         {showInstagramHint && (
           <div className="flex flex-wrap items-center gap-x-2 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-400">
@@ -500,15 +558,85 @@ export default function App() {
       </section>
 
       <section className="flex-1 flex flex-col gap-2 overflow-y-auto">
-        {queue.some((item) => isFinished(item.status)) && (
-          <button
-            onClick={() => void invoke("clear_finished_tasks").catch((err) => setErrorMsg(String(err)))}
-            className="self-end rounded-md border border-zinc-800 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
-          >
-            Bitenleri Temizle
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div role="group" aria-label="İndirme listeleri" className="flex gap-1 rounded-lg border border-zinc-800 bg-zinc-950 p-1">
+            {([
+              ["queue", `Kuyruk (${queue.length})`],
+              ["history", `Geçmiş (${history?.length ?? 0})`],
+            ] as const).map(([tab, label]) => (
+              <button
+                key={tab}
+                type="button"
+                aria-pressed={listTab === tab}
+                onClick={() => setListTab(tab)}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium ${
+                  listTab === tab ? "bg-zinc-800 text-zinc-100" : "text-zinc-400 hover:text-zinc-100"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {listTab === "queue" && queue.some((item) => isFinished(item.status)) && (
+            <button
+              onClick={() => void invoke("clear_finished_tasks").catch((err) => setErrorMsg(String(err)))}
+              className="rounded-md border border-zinc-800 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+            >
+              Bitenleri Temizle
+            </button>
+          )}
+          {listTab === "history" && !!history?.length && (
+            <button
+              onClick={() => void invoke("clear_history").catch((err) => setErrorMsg(String(err)))}
+              className="rounded-md border border-zinc-800 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+            >
+              Geçmişi Temizle
+            </button>
+          )}
+        </div>
+        {listTab === "history" && (
+          history?.length ? history.map((item) => (
+            <div key={item.id} className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 flex-1 basis-56 flex-col gap-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300">{item.platform_label}</span>
+                  <time className="text-[11px] text-zinc-400">{new Date(item.completed_at * 1000).toLocaleString()}</time>
+                </div>
+                <span className="truncate text-xs text-zinc-200" title={item.url}>{item.url}</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                <button
+                  onClick={() => openDownloadFolder(item.target_dir)}
+                  className="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  Klasörde Göster
+                </button>
+                <button
+                  onClick={() => void handleRedownload(item.url)}
+                  disabled={!settings || !listenersReady}
+                  className="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Tekrar İndir
+                </button>
+                <button
+                  onClick={() => void invoke("remove_history_item", { id: item.id }).catch((err) => setErrorMsg(String(err)))}
+                  className="rounded-md p-1 text-zinc-400 hover:bg-zinc-800 hover:text-red-300"
+                  aria-label="Geçmiş kaydını sil"
+                  title="Geçmiş kaydını sil"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          )) : (
+            <div className="flex-1 flex items-center justify-center rounded-xl border border-dashed border-zinc-800 text-xs text-zinc-500">
+              {history === undefined ? "Geçmiş yükleniyor..." : history === null ? "Geçmiş yüklenemedi." : "Henüz indirme geçmişi yok."}
+            </div>
+          )
         )}
-        {queue.length === 0 ? (
+        {listTab === "queue" && (queue.length === 0 ? (
           <div className="flex-1 flex items-center justify-center border border-dashed border-zinc-800 rounded-xl text-xs text-zinc-500">
             {queueReady ? "Henüz indirme yok. Link yapıştırıp Enter'a basabilirsin." : "Kuyruk yükleniyor..."}
           </div>
@@ -553,11 +681,7 @@ export default function App() {
                 )}
                 {item.status === "done" && (
                   <button
-                    onClick={() =>
-                      void invoke("open_download_folder", { path: item.target_dir }).catch((err) =>
-                        setErrorMsg(String(err))
-                      )
-                    }
+                    onClick={() => openDownloadFolder(item.target_dir)}
                     className="flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
                   >
                     <FolderOpen className="h-3.5 w-3.5" />
@@ -590,7 +714,7 @@ export default function App() {
               )}
             </div>
           ))
-        )}
+        ))}
       </section>
 
       <dialog
