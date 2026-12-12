@@ -2,14 +2,14 @@
 
 Lightweight, local-first desktop media downloader built with **Tauri v2 (Rust)** and **React + Tailwind CSS**.
 
-Supports **YouTube**, **Instagram** (posts, carousels, reels, stories), and **X (Twitter)** with source-quality remuxing (zero re-encoding), concurrent queue management, clip trimming, opt-in zero-CPU clipboard watching, and a ~15 MB system-tray background mode.
+Supports **YouTube**, **Instagram** (posts, carousels, reels, stories), and **X (Twitter)** with source-quality remuxing (zero re-encoding), concurrent queue management, clip trimming, opt-in zero-CPU clipboard watching, and a ~4-5 MB system-tray background mode.
 
 ## Features
 
 - **Source Quality (Zero Re-encoding):** Pulls the highest available stream and remuxes via `ffmpeg` (`-c copy`) into MKV or compatible H.264/AAC MP4.
 - **Audio Mode:** Extracts best audio to MP3 with embedded cover art and metadata.
 - **YouTube Clip Trimming:** Download only a specific timestamp range (`--download-sections`) without fetching the full video.
-- **Ultra-Low Background Footprint:** Closing the window destroys the WebView while keeping the Rust core in the System Tray (~15 MB RAM).
+- **Ultra-Low Background Footprint:** Closing the window destroys the WebView while keeping the Rust core in the System Tray (~4-5 MB RAM).
 - **Zero-CPU Clipboard Watcher:** Opt-in OS-event listener (`clipboard-master`) that detects copied YouTube/Instagram/X links without polling.
 - **Built-in Engine Updater:** Downloads and updates `yt-dlp` and `gallery-dl` into the local app data directory with one click.
 - **Persistent Settings** keep your quality, download folder, cookie source, and clipboard watcher preferences across restarts.
